@@ -8,7 +8,7 @@ uncertainty and fidelity, ablations, and paper-ready tables and figures.
 * `silvanet.py`: the framework (run `python silvanet.py --mode smoke` for a CPU self-test)
 * `docs/ANALYSIS.md`: diagnosis of the v2 Kaggle log, Restormer limitations, design rationale, sources
 * `legacy/sina_net_v2.py`: the previous SINA-Net v2 script, kept verbatim for reference
-* `tests/test_silvanet.py`: 45 CPU unit tests (`python -m pytest -q tests/`)
+* `tests/test_silvanet.py`: 54 CPU unit tests, including a 2-process DDP run (`python -m pytest -q tests/`)
 
 ## What is new
 
@@ -28,15 +28,22 @@ against the corresponding Restormer, FFTformer or v2 counterpart.
 | Model | Params (M) | GMACs @128x128 |
 |---|---|---|
 | Restormer (published) | 26.13 | 35.31 |
-| SILVANet base (`dims=(48,96,192,384)`, default) | 15.29 | 15.65 |
-| SILVANet large (`--dims "(64,128,256,512)"`, capacity-matched to Restormer) | 26.73 | 26.57 |
+| SILVANet base (`dims=(48,96,192,384)`, default) | 15.28 | 13.94 |
+| SILVANet large (`--dims "(64,128,256,512)"`, capacity-matched to Restormer) | 26.71 | 24.09 |
 
-MACs include FFT, grid-sample and attention products (`FlopCounterMode` + analytic counts).
+MACs include FFT and attention products (`FlopCounterMode` + analytic counts).
 
-## Quick start (Kaggle)
+## Quick start (Kaggle, T4 x2)
+
+Save `silvanet.py` into the working directory, then run it as a script so it can start one DDP
+process per GPU (fp16 tensor cores; bf16 is used only on A100/H100/L4-class GPUs):
 
 ```bash
 python silvanet.py --mode smoke
+```
+
+```bash
+python silvanet.py --mode profile --task deblur
 ```
 
 ```bash

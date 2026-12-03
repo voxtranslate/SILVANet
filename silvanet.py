@@ -135,7 +135,7 @@ except Exception:  # pragma: no cover
 @dataclass
 class Config:
     # ---------------- run ----------------
-    mode: str = "full"            # full | train | eval | explain | ablate | report | benchmark | smoke
+    mode: str = "full"            # full | train | eval | explain | ablate | report | benchmark | profile | smoke
     task: str = "deblur"          # deblur | derain | denoise | defocus | all_in_one
     run_name: str = ""            # default: f"silvanet_{task}"
     work_dir: str = "/kaggle/working/runs" if os.path.isdir("/kaggle/working") else "./runs"
@@ -175,9 +175,10 @@ class Config:
     osla_fan: bool = True         # rotation-equivariant head fan (False -> all heads on one line)
     osla_rho: float = 1.5         # structure-tensor integration scale (Gaussian sigma, feature pixels)
     flta_windows: Tuple[int, ...] = (32, 16, 16, 8)   # per level footprint (feature pixels)
-    flta_overlap: bool = True
+    flta_mode: str = "shift"      # shift (fast, alternating half-window offset) | fixed | overlap (Hann-blended, ~4x cost)
     ffn: str = "swffn"            # swffn | swffn_static | dffn_static | gdfn
     stft_patch: int = 8
+    stft_mode: str = "shift"      # shift (fast, alternating half-patch offset) | fixed | overlap (sqrt-Hann WOLA, ~4x cost)
     skip_fusion: str = "lqc"      # lqc | add | concat | legacy
     uncertainty_head: bool = True
 
@@ -193,7 +194,10 @@ class Config:
     # (fraction of total_iters, patch, batch); patches must be multiples of 8
     progressive: Tuple[Tuple[float, int, int], ...] = ((0.35, 128, 8), (0.30, 192, 4), (0.35, 256, 2))
     ema_decay: float = 0.999
-    grad_checkpoint: bool = True  # per-block activation checkpointing (fits 256px patches on a 16 GB GPU)
+    grad_checkpoint: bool = False # per-block activation checkpointing (auto-enabled on OOM in single-process runs)
+    multi_gpu: str = "auto"       # auto (DDP when >1 GPU and run as a script, else DataParallel) | ddp | dp | off
+    compile: bool = False         # torch.compile the training model (fuses OSLA/SW-FFN elementwise ops; first steps slow)
+    ddp_port: int = 29533
     resume_from: str = ""         # Kaggle multi-session: path to a previous latest.pth (e.g. an attached output dataset)
     log_every: int = 100
     val_every: int = 2_000
@@ -294,8 +298,12 @@ def set_seed(seed: int, deterministic: bool = False):
 def amp_settings(cfg: Config) -> Tuple[bool, torch.dtype]:
     if not (cfg.amp and cfg.device.startswith("cuda") and torch.cuda.is_available()):
         return False, torch.float32
-    if cfg.amp_dtype == "bf16" or (cfg.amp_dtype == "auto" and torch.cuda.is_bf16_supported()):
+    dev = torch.device(cfg.device)
+    major = torch.cuda.get_device_capability(dev if dev.index is not None else 0)[0]
+    if cfg.amp_dtype == "bf16" or (cfg.amp_dtype == "auto" and major >= 8):
         return True, torch.bfloat16
+    # Turing (T4), Volta, Pascal: no native bf16 (torch reports it as 'supported' via slow
+    # emulation, which made AMP slower than fp32 on Kaggle T4). fp16 + GradScaler uses tensor cores.
     return True, torch.float16
 
 
@@ -692,11 +700,33 @@ def discover_root(cfg: Config, hint: str, probe, keywords: Sequence[str], label:
 # ==============================================================================
 # 4. DATASETS, SAMPLERS, SPLITS
 # ==============================================================================
+def read_image_raw(path: str) -> Tuple[np.ndarray, float]:
+    """Integer HWC RGB array (uint8/uint16, not yet copied) + its full-scale value."""
+    img = cv2.imread(path, cv2.IMREAD_UNCHANGED) if cv2 is not None else None
+    if img is not None:
+        if img.ndim == 2:
+            img = np.stack([img] * 3, axis=-1)
+        img = img[:, :, 2::-1] if img.shape[2] >= 3 else img
+        return img, (65535.0 if img.dtype == np.uint16 else 255.0)
+    with Image.open(path) as im:
+        return np.asarray(im.convert("RGB")), 255.0
+
+
+def _read_sample_raw(s: Sample):
+    raws = [read_image_raw(p) for p in s.deg]
+    clean, cs = read_image_raw(s.clean)
+    h = min([r[0].shape[0] for r in raws] + [clean.shape[0]])
+    w = min([r[0].shape[1] for r in raws] + [clean.shape[1]])
+    return [(r[0][:h, :w], r[1]) for r in raws], (clean[:h, :w], cs)
+
+
+def _to_float(parts) -> np.ndarray:
+    return np.concatenate([a.astype(np.float32) / sc for a, sc in parts], axis=2) if len(parts) > 1 else parts[0][0].astype(np.float32) / parts[0][1]
+
+
 def _read_sample(s: Sample) -> Tuple[np.ndarray, np.ndarray]:
-    deg = np.concatenate([read_image(p) for p in s.deg], axis=2) if len(s.deg) > 1 else read_image(s.deg[0])
-    clean = read_image(s.clean)
-    h, w = min(deg.shape[0], clean.shape[0]), min(deg.shape[1], clean.shape[1])
-    return deg[:h, :w], clean[:h, :w]
+    degs, clean = _read_sample_raw(s)
+    return np.ascontiguousarray(_to_float(degs)), np.ascontiguousarray(_to_float([clean]))
 
 
 def _dihedral_np(a: np.ndarray, k: int) -> np.ndarray:
@@ -716,16 +746,17 @@ class TrainCropDataset(Dataset):
         return len(self.samples)
 
     def __getitem__(self, i):
-        deg, clean = _read_sample(self.samples[i])
+        degs, clean = _read_sample_raw(self.samples[i])
         p = self.patch
-        h, w = deg.shape[:2]
-        if h < p or w < p:  # symmetric padding never fails, unlike torch reflect on tiny images
-            ph, pw = max(0, p - h), max(0, p - w)
+        h, w = clean[0].shape[:2]
+        y, x = random.randint(0, max(0, h - p)), random.randint(0, max(0, w - p))
+        crop = lambda a: a[y:y + p, x:x + p]
+        deg = _to_float([(crop(a), sc) for a, sc in degs])          # crop BEFORE float conversion
+        clean = _to_float([(crop(clean[0]), clean[1])])
+        if deg.shape[0] < p or deg.shape[1] < p:  # symmetric padding never fails on tiny images
+            ph, pw = max(0, p - deg.shape[0]), max(0, p - deg.shape[1])
             deg = np.pad(deg, ((0, ph), (0, pw), (0, 0)), mode="symmetric")
             clean = np.pad(clean, ((0, ph), (0, pw), (0, 0)), mode="symmetric")
-            h, w = deg.shape[:2]
-        y, x = random.randint(0, h - p), random.randint(0, w - p)
-        deg, clean = deg[y:y + p, x:x + p], clean[y:y + p, x:x + p]
         k = random.randint(0, 7)
         return to_tensor(_dihedral_np(deg, k)), to_tensor(_dihedral_np(clean, k))
 
@@ -1032,7 +1063,7 @@ def gaussian_blur(x: torch.Tensor, sigma: float) -> torch.Tensor:
 
 class LayerNorm2d(nn.Module):
     """Per-pixel LayerNorm over channels. Unlike v2's GroupNorm(1, C), its statistics do not depend
-    on the image size, which removes one source of train/test inconsistency."""
+    on the image size. One fused var_mean pass in fp32; the output keeps the input dtype."""
 
     def __init__(self, c: int, eps: float = 1e-6):
         super().__init__()
@@ -1043,8 +1074,7 @@ class LayerNorm2d(nn.Module):
     def forward(self, x):
         dt = x.dtype
         xf = x.float()
-        mu = xf.mean(1, keepdim=True)
-        var = (xf - mu).pow(2).mean(1, keepdim=True)
+        var, mu = torch.var_mean(xf, dim=1, keepdim=True, correction=0)
         y = (xf - mu) * torch.rsqrt(var + self.eps)
         return (y * self.weight.view(1, -1, 1, 1) + self.bias.view(1, -1, 1, 1)).to(dt)
 
@@ -1062,13 +1092,24 @@ class Capturable(nn.Module):
             self.last = {k: (v.detach().float().cpu() if torch.is_tensor(v) else v) for k, v in tensors.items()}
 
 
+def window_partition_geometry(H: int, W: int, win: int, shift: bool) -> Tuple[Tuple[int, int, int, int], int, int]:
+    """Pads for non-overlapping win x win windows whose grid is offset by win/2 when `shift`
+    (Swin-style alternation, but with reflect padding instead of cyclic roll: no wrap-around mixing
+    of opposite image borders)."""
+    off = win // 2 if shift else 0
+    Hp = math.ceil((H + off) / win) * win
+    Wp = math.ceil((W + off) / win) * win
+    return (off, Wp - W - off, off, Hp - H - off), Hp, Wp
+
+
 # ==============================================================================
 # 6. NOVEL COMPONENTS
 # ==============================================================================
 class OrientationField(nn.Module):
     """Multichannel (Di Zenzo) structure tensor -> dominant local orientation theta and coherence
     in [0,1]. Parameter-free and computed without gradients: a geometric prior, not a learned
-    offset field, so it cannot collapse the way learned deformable offsets can."""
+    offset field, so it cannot collapse the way learned deformable offsets can. Derivatives run in
+    the ambient precision; only the 3-channel tensor is smoothed and angled in fp32."""
 
     def __init__(self, rho: float = 1.5):
         super().__init__()
@@ -1078,12 +1119,12 @@ class OrientationField(nn.Module):
 
     @torch.no_grad()
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, C, H, W = x.shape
+        g = F.conv2d(safe_pad(x, (1, 1, 1, 1)), self.sobel.to(x.dtype).repeat(C, 1, 1, 1), groups=C).view(B, C, 2, H, W)
+        gx, gy = g[:, :, 0], g[:, :, 1]
+        J = torch.stack([(gx * gx).mean(1, dtype=torch.float32), (gy * gy).mean(1, dtype=torch.float32),
+                         (gx * gy).mean(1, dtype=torch.float32)], 1)
         with torch.autocast(device_type=device_type_of(x), enabled=False):
-            B, C, H, W = x.shape
-            xf = safe_pad(x.float().reshape(B * C, 1, H, W), (1, 1, 1, 1))
-            g = F.conv2d(xf, self.sobel).view(B, C, 2, H, W)
-            gx, gy = g[:, :, 0], g[:, :, 1]
-            J = torch.stack([(gx * gx).mean(1), (gy * gy).mean(1), (gx * gy).mean(1)], 1)
             J = gaussian_blur(J, self.rho)
             jxx, jyy, jxy = J[:, 0:1], J[:, 1:2], J[:, 2:3]
             theta = 0.5 * torch.atan2(2 * jxy, jxx - jyy)
@@ -1091,14 +1132,29 @@ class OrientationField(nn.Module):
         return theta, coh.clamp(0, 1)
 
 
+def line_offsets(angle: float, samples: int, dilation: int) -> List[Tuple[int, int]]:
+    """Integer (dy, dx) offsets of K samples on a digital (Bresenham-rounded) line through 0."""
+    ts = [(i - (samples - 1) / 2.0) * dilation for i in range(samples)]
+    return [(int(round(t * math.sin(angle))), int(round(t * math.cos(angle)))) for t in ts]
+
+
 class OrientationSteeredLineAttention(Capturable):
-    """N1 (OSLA). Each head attends over K bilinearly sampled points on a line through the pixel.
-    The line angle is theta(x) + h*pi/H_heads + learnable delta_h, where theta is the local
-    structure orientation. Together the heads form a star neighbourhood that rotates with the
-    image content. That suits motion-blur trajectories and rain streaks, which are oriented
-    line processes that axis-aligned windows (Swin/NA) and fixed H/V strips (Stripformer)
-    cannot follow. Cost is O(HW * K * C) rather than O(HW * k^2 * C), with cosine attention
-    and a learnable temperature (fp16-safe, bounded logits)."""
+    """N1 (OSLA), the steerable formulation. Head h attends over K samples on a digital line at the
+    fixed angle phi_h = h*pi/H. The heads form a rotation-equivariant fan of basis directions.
+    The fan is *steered* per pixel by the structure-tensor orientation theta(x) and coherence c(x),
+    as in steerable-filter theory (Freeman & Adelson, 1991):
+
+        w_h(x) = H * softmax_h( kappa * c(x) * cos 2(theta(x) - phi_h) + b_h )
+
+    which re-weights head outputs toward the directions aligned with (or, if kappa < 0, across)
+    the local structure. Isotropic regions (c ~ 0) get uniform weights. Motion-blur trajectories
+    and rain streaks are oriented line processes: Restormer's MDTA has no spatial or directional
+    attention, Stripformer uses only H/V strips, and neighbourhood attention uses isotropic
+    windows.
+
+    Speed: samples are integer shifts of padded K/V tensors (plain slicing, no grid_sample with its
+    slow scatter backward), computed in the ambient fp16 precision with cosine attention and a
+    learnable temperature. Cost is O(HW * K * C)."""
 
     def __init__(self, dim: int, heads: int, samples: int = 7, dilation: int = 1,
                  steer: bool = True, fan: bool = True, rho: float = 1.5):
@@ -1107,67 +1163,94 @@ class OrientationSteeredLineAttention(Capturable):
         self.qkv = nn.Conv2d(dim, dim * 3, 1, bias=False)
         self.qkv_dw = nn.Conv2d(dim * 3, dim * 3, 3, padding=1, groups=dim * 3, bias=False)
         self.proj = nn.Conv2d(dim, dim, 1, bias=False)
-        self.log_temp = nn.Parameter(torch.full((1, heads, 1, 1, 1), math.log(5.0)))
-        self.rpb = nn.Parameter(torch.zeros(1, heads, samples, 1, 1))
+        self.log_temp = nn.Parameter(torch.full((heads,), math.log(5.0)))
+        self.rpb = nn.Parameter(torch.zeros(heads, samples))
         nn.init.trunc_normal_(self.rpb, std=0.02)
-        phase = torch.arange(heads, dtype=torch.float32) * math.pi / heads if fan else torch.zeros(heads)
-        self.register_buffer("phase", phase.view(1, heads, 1, 1), persistent=False)
-        self.phase_delta = nn.Parameter(torch.zeros(1, heads, 1, 1))
-        t = (torch.arange(samples, dtype=torch.float32) - (samples - 1) / 2.0) * dilation
-        self.register_buffer("t", t.view(1, 1, samples, 1, 1), persistent=False)
+        angles = [h * math.pi / heads if fan else 0.0 for h in range(heads)]
+        self.angles = angles
+        self.offsets = [line_offsets(a, samples, dilation) for a in angles]
+        self.R = max(1, max(max(abs(dy), abs(dx)) for offs in self.offsets for dy, dx in offs))
+        self.register_buffer("phase", torch.tensor(angles, dtype=torch.float32).view(1, heads, 1, 1), persistent=False)
+        if steer:  # created only when used (DDP requires every parameter to receive a gradient)
+            self.kappa = nn.Parameter(torch.tensor(1.0))
+            self.head_bias = nn.Parameter(torch.zeros(1, heads, 1, 1))
+        t = (torch.arange(samples, dtype=torch.float32) - (samples - 1) / 2.0).abs() * dilation
+        self.register_buffer("t_abs", t.view(1, samples, 1, 1), persistent=False)
         self.orient = OrientationField(rho) if steer else None
         self.extra_macs = 0
 
+    def steering(self, x: torch.Tensor):
+        if self.orient is None:
+            return None, None, None
+        theta, coh = self.orient(x)
+        logits = self.kappa * coh * torch.cos(2.0 * (theta - self.phase)) + self.head_bias
+        return logits.softmax(1) * self.heads, theta, coh
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
-        h, hd, K = self.heads, self.hd, self.K
+        h, hd, K, R = self.heads, self.hd, self.K, self.R
         q, k, v = self.qkv_dw(self.qkv(x)).chunk(3, dim=1)
-        if self.orient is not None:
-            theta, coh = self.orient(x)
-        else:
-            theta, coh = x.new_zeros(B, 1, H, W, dtype=torch.float32), None
-        ang = theta + self.phase + self.phase_delta                    # (B,h,H,W)
-        dx, dy = torch.cos(ang).unsqueeze(2), torch.sin(ang).unsqueeze(2)
-        ys = torch.arange(H, device=x.device, dtype=torch.float32).view(1, 1, 1, H, 1)
-        xs = torch.arange(W, device=x.device, dtype=torch.float32).view(1, 1, 1, 1, W)
-        px, py = xs + self.t * dx, ys + self.t * dy                     # (B,h,K,H,W)
-        grid = torch.stack([(2 * px + 1) / W - 1, (2 * py + 1) / H - 1], dim=-1).view(B * h, K * H, W, 2)
-        kv = torch.cat([k.reshape(B, h, hd, H, W), v.reshape(B, h, hd, H, W)], 2).reshape(B * h, 2 * hd, H, W)
-        kv_s = F.grid_sample(kv.float(), grid, mode="bilinear", padding_mode="reflection", align_corners=False)
-        kv_s = kv_s.view(B, h, 2 * hd, K, H, W)
-        k_s, v_s = kv_s[:, :, :hd], kv_s[:, :, hd:]
-        qn = F.normalize(q.float().reshape(B, h, hd, 1, H, W), dim=2)
-        kn = F.normalize(k_s, dim=2)
-        logits = (qn * kn).sum(2) * self.log_temp.clamp(max=math.log(100.0)).exp() + self.rpb   # (B,h,K,H,W)
-        attn = logits.softmax(dim=2)
-        out = (attn.unsqueeze(2) * v_s).sum(3).reshape(B, C, H, W)
-        self.extra_macs = B * h * H * W * K * (hd * 2 + 4 * 2 * hd)
+        qn = F.normalize(q.float().view(B, h, hd, H, W), dim=2).to(q.dtype)
+        kn = F.normalize(k.float().view(B, h, hd, H, W), dim=2).to(k.dtype)
+        kp = safe_pad(kn.reshape(B, C, H, W), (R, R, R, R)).view(B, h, hd, H + 2 * R, W + 2 * R)
+        vp = safe_pad(v, (R, R, R, R)).view(B, h, hd, H + 2 * R, W + 2 * R)
+        w, theta, coh = self.steering(x)
+        scale = self.log_temp.clamp(max=math.log(100.0)).exp()
+        outs, attns = [], []
+        for j in range(h):
+            sl = [(slice(R + dy, R + dy + H), slice(R + dx, R + dx + W)) for dy, dx in self.offsets[j]]
+            ks = torch.stack([kp[:, j, :, a, b] for a, b in sl], 1)                 # (B,K,hd,H,W)
+            logits = (ks * qn[:, j].unsqueeze(1)).sum(2).float() * scale[j] + self.rpb[j].view(1, K, 1, 1)
+            at = logits.softmax(1)                                                  # (B,K,H,W)
+            vs = torch.stack([vp[:, j, :, a, b] for a, b in sl], 1)
+            o = (vs * at.unsqueeze(2).to(vs.dtype)).sum(1)                          # (B,hd,H,W)
+            if w is not None:
+                o = o * w[:, j:j + 1].to(o.dtype)
+            outs.append(o)
+            if self.capture:
+                attns.append(at)
+        out = torch.cat(outs, 1)
+        self.extra_macs = B * H * W * K * C * 2
         if self.capture:
-            reach = (attn * self.t.abs()).sum(2)                         # attended distance per head
-            ent = -(attn * attn.clamp_min(1e-8).log()).sum(2) / math.log(K)
-            self.stash(theta=theta, coherence=coh if coh is not None else torch.zeros_like(theta),
-                       reach=reach, entropy=ent, angles=ang, t=self.t.flatten())
-        return self.proj(out.to(x.dtype))
+            A = torch.stack(attns, 1)                                               # (B,h,K,H,W)
+            self.stash(theta=theta if theta is not None else torch.zeros(B, 1, H, W),
+                       coherence=coh if coh is not None else torch.zeros(B, 1, H, W),
+                       weights=w if w is not None else torch.ones(B, h, H, W),
+                       reach=(A * self.t_abs.unsqueeze(1)).sum(2),
+                       entropy=-(A * A.clamp_min(1e-8).log()).sum(2) / math.log(K),
+                       angles=torch.tensor(self.angles), offsets=self.offsets)
+        return self.proj(out)
 
 
 class FootprintLockedTransposedAttention(Capturable):
     """N2 (FLTA). Restormer's transposed (channel-covariance) attention, but each C_h x C_h
-    attention matrix is estimated on a fixed spatial footprint (win x win, stride win/2). The
-    outputs are blended with a periodic-Hann partition of unity, which sums to exactly 1 at 50%
-    overlap, so the result is seamless. The statistics have the same support during training and
-    on full-resolution test images, which removes Restormer's train-test inconsistency by
-    construction (TLC reports that inconsistency costs Restormer 0.65 dB on GoPro).
+    attention matrix is estimated on a fixed spatial footprint of win x win pixels. The statistics
+    have the same support on 128px training crops and on full-resolution test images, which
+    removes Restormer's train/test inconsistency by construction (TLC reports it costs Restormer
+    0.65 dB on GoPro).
+      mode="shift"   non-overlapping windows via reshape; the grid is offset by win/2 on alternate
+                     blocks (fast default)
+      mode="fixed"   same, no offset (ablation)
+      mode="overlap" 50%-overlap windows blended by a periodic-Hann partition of unity (seamless,
+                     about 4x the cost; ablation)
     `global_mode=True` is Restormer's MDTA itself and serves as the ablation baseline."""
 
-    def __init__(self, dim: int, heads: int, window: int = 16, overlap: bool = True, global_mode: bool = False):
+    def __init__(self, dim: int, heads: int, window: int = 16, mode: str = "shift", shift: bool = False,
+                 global_mode: bool = False):
         super().__init__()
-        self.heads, self.hd, self.window, self.overlap, self.global_mode = heads, dim // heads, window, overlap, global_mode
+        self.heads, self.hd, self.window, self.global_mode = heads, dim // heads, window, global_mode
+        self.mode, self.shift = mode, (shift and mode == "shift")
         self.qkv = nn.Conv2d(dim, dim * 3, 1, bias=False)
         self.qkv_dw = nn.Conv2d(dim * 3, dim * 3, 3, padding=1, groups=dim * 3, bias=False)
         self.proj = nn.Conv2d(dim, dim, 1, bias=False)
         self.temperature = nn.Parameter(torch.ones(1, heads, 1, 1))
-        w1 = hann_periodic(window) if overlap else torch.ones(window)
+        w1 = hann_periodic(window)
         self.register_buffer("blend", torch.outer(w1, w1).reshape(-1), persistent=False)
+
+    def _attend(self, q, k, v, temp):
+        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
+        attn = ((q @ k.transpose(-2, -1)) * temp).softmax(-1)
+        return attn @ v, attn
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
@@ -1175,58 +1258,66 @@ class FootprintLockedTransposedAttention(Capturable):
         qkv = self.qkv_dw(self.qkv(x))
         if self.global_mode:  # Restormer MDTA
             q, k, v = (t.reshape(B, h, hd, H * W) for t in qkv.chunk(3, dim=1))
-            q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
-            attn = ((q @ k.transpose(-2, -1)) * self.temperature).softmax(-1)
-            out = (attn @ v).reshape(B, C, H, W)
+            out, attn = self._attend(q, k, v, self.temperature)
             if self.capture:
-                ent = -(attn * attn.clamp_min(1e-8).log()).sum(-1).mean((1, 2)) / math.log(hd)
+                ent = -(attn * attn.clamp_min(1e-8).log()).sum(-1).mean((1, 2)) / math.log(max(hd, 2))
                 self.stash(entropy=ent.view(B, 1, 1).expand(B, 2, 2))
-            return self.proj(out)
+            return self.proj(out.reshape(B, C, H, W))
         w = self.window
-        pads, Hp, Wp, s = footprint_geometry(H, W, w, self.overlap)
-        qkv = safe_pad(qkv, pads)
-        cols = F.unfold(qkv, w, stride=s)                                # (B, 3C*w*w, L)
-        L = cols.shape[-1]
-        cols = cols.view(B, 3, h, hd, w * w, L).permute(0, 5, 1, 2, 3, 4)  # (B,L,3,h,hd,w*w)
-        q, k, v = cols[:, :, 0], cols[:, :, 1], cols[:, :, 2]
-        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
-        attn = ((q @ k.transpose(-2, -1)) * self.temperature.view(1, 1, h, 1, 1)).softmax(-1)  # (B,L,h,hd,hd)
-        out = attn @ v                                                    # (B,L,h,hd,w*w)
-        blend = self.blend.to(out.dtype)
-        out = (out * blend).permute(0, 2, 3, 4, 1).reshape(B, C * w * w, L)
-        out = F.fold(out, (Hp, Wp), w, stride=s) / fold_normalizer(Hp, Wp, w, s, blend, f"flta{int(self.overlap)}").to(out.dtype)
-        out = out[..., pads[2]:pads[2] + H, pads[0]:pads[0] + W]
+        if self.mode == "overlap":
+            pads, Hp, Wp, s = footprint_geometry(H, W, w, True)
+            cols = F.unfold(safe_pad(qkv, pads), w, stride=s)                   # (B, 3C*w*w, L)
+            L = cols.shape[-1]
+            cols = cols.view(B, 3, h, hd, w * w, L).permute(0, 5, 1, 2, 3, 4)   # (B,L,3,h,hd,w*w)
+            out, attn = self._attend(cols[:, :, 0], cols[:, :, 1], cols[:, :, 2], self.temperature.view(1, 1, h, 1, 1))
+            blend = self.blend.to(out.dtype)
+            out = (out * blend).permute(0, 2, 3, 4, 1).reshape(B, C * w * w, L)
+            out = F.fold(out, (Hp, Wp), w, stride=s) / fold_normalizer(Hp, Wp, w, s, blend, "flta_hann").to(out.dtype)
+            out = out[..., pads[2]:pads[2] + H, pads[0]:pads[0] + W]
+            grid = ((Hp - w) // s + 1, (Wp - w) // s + 1)
+        else:
+            pads, Hp, Wp = window_partition_geometry(H, W, w, self.shift)
+            nH, nW = Hp // w, Wp // w
+            t = safe_pad(qkv, pads).view(B, 3, h, hd, nH, w, nW, w).permute(1, 0, 4, 6, 2, 3, 5, 7)
+            t = t.reshape(3, B, nH * nW, h, hd, w * w)
+            out, attn = self._attend(t[0], t[1], t[2], self.temperature.view(1, 1, h, 1, 1))  # (B,L,h,hd,w*w)
+            out = out.view(B, nH, nW, h, hd, w, w).permute(0, 3, 4, 1, 5, 2, 6).reshape(B, C, Hp, Wp)
+            out = out[..., pads[2]:pads[2] + H, pads[0]:pads[0] + W]
+            grid = (nH, nW)
         if self.capture:
-            nH, nW = (Hp - w) // s + 1, (Wp - w) // s + 1
             ent = -(attn * attn.clamp_min(1e-8).log()).sum(-1).mean((2, 3)) / math.log(max(hd, 2))
-            self.stash(entropy=ent.view(B, nH, nW))
+            self.stash(entropy=ent.view(B, *grid))
         return self.proj(out)
 
 
 class STFTWienerGate(Capturable):
-    """N3 core. Overlapping windowed 2D STFT (sqrt-Hann analysis and synthesis, 50% overlap,
-    so analysis*synthesis = Hann sums to 1: perfect reconstruction). Each channel, frequency and
-    patch gets a scale-invariant learned Wiener gain
+    """N3 core: short-time 2D Fourier filtering with a scale-invariant, content-adaptive Wiener gain
+    for each channel, frequency and patch:
 
         G = |X|^2 / (|X|^2 + lambda_cf * E_patch,c) * exp(beta_cf),   DC passes with exp(beta)
 
-    where E is the patch's AC energy. G is invariant to feature scaling, bounded, and adapts to
-    content. The boost exp(beta_cf) lets the gate re-amplify frequency bands that blur
-    attenuated, which a pure Wiener *denoiser* (G <= 1) cannot do. Modes:
-        adaptive=True,  overlap=True  -> SW-FFN (ours)
-        adaptive=False, overlap=True  -> static spectral weights with WOLA (ablation)
-        adaptive=False, overlap=False -> FFTformer-DFFN-style static weights on non-overlapping
-                                         patches (closest prior art, ablation)
-    Runs in fp32 with autocast disabled: ComplexHalf is experimental and was a NaN source in v2."""
+    where E is the patch's AC energy. G is invariant to feature scaling and bounded. The boost
+    exp(beta_cf) lets the gate re-amplify frequency bands that blur attenuated, which a pure Wiener
+    denoiser (G <= 1) cannot do. The spectrogram is the non-negative member of Cohen's class, a
+    valid PSD unlike v2's squared pseudo-WVD.
+      mode="shift"   P x P patches via reshape (rectangular window, perfect reconstruction at unit
+                     gain); the patch grid is offset by P/2 on alternate blocks, so block seams never
+                     line up across depth (fast default)
+      mode="fixed"   same, no offset
+      mode="overlap" sqrt-Hann WOLA with 50% overlap (seamless, about 4x the cost; ablation)
+    adaptive=False gives static spectral weights. adaptive=False with mode="fixed" is the
+    FFTformer-DFFN-style ablation (closest prior art). The FFT runs in fp32 because ComplexHalf is
+    experimental and was a NaN source in v2; everything outside the gate stays fp16."""
 
-    def __init__(self, channels: int, patch: int = 8, adaptive: bool = True, overlap: bool = True):
+    def __init__(self, channels: int, patch: int = 8, adaptive: bool = True, mode: str = "shift", shift: bool = False):
         super().__init__()
-        self.P, self.adaptive, self.overlap = patch, adaptive, overlap
+        self.P, self.adaptive, self.mode, self.shift = patch, adaptive, mode, (shift and mode == "shift")
         P, Pf = patch, patch // 2 + 1
-        w1 = hann_periodic(P).sqrt() if overlap else torch.ones(P)
+        w1 = hann_periodic(P).sqrt() if mode == "overlap" else torch.ones(P)
         self.register_buffer("win", torch.outer(w1, w1), persistent=False)
-        # lambda=0.01 -> near-identity at init (v3.0 used 0.1, which acted as a strong low-pass prior)
-        self.lam_raw = nn.Parameter(torch.full((channels, P, Pf), math.log(math.expm1(0.01))))
+        # lambda=0.01 -> near-identity at init (0.1 acted as a strong low-pass prior)
+        if adaptive:
+            self.lam_raw = nn.Parameter(torch.full((channels, P, Pf), math.log(math.expm1(0.01))))
         self.beta = nn.Parameter(torch.zeros(channels, P, Pf))
         dc = torch.zeros(P, Pf)
         dc[0, 0] = 1.0
@@ -1236,42 +1327,56 @@ class STFTWienerGate(Capturable):
         self.register_buffer("radius", (torch.sqrt(fx ** 2 + fy ** 2) / math.sqrt(0.5)).clamp(max=1.0), persistent=False)
         self.extra_macs = 0
 
+    def _gain(self, X: torch.Tensor, shape) -> torch.Tensor:
+        """X: complex (..., C, ..., P, Pf) with frequency in the last two dims; shape broadcasts params."""
+        P = self.P
+        gain = self.beta.clamp(-4.0, 4.0).exp().view(shape)
+        if not self.adaptive:
+            return gain
+        pw = X.real ** 2 + X.imag ** 2
+        dcm = self.dc_mask
+        E = (pw * (1.0 - dcm)).sum((-2, -1), keepdim=True) / (P * (P // 2 + 1) - 1) + 1e-8
+        G = pw / (pw + F.softplus(self.lam_raw).view(shape) * E)
+        return (G * (1.0 - dcm) + dcm) * gain
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dt = x.dtype
+        P, Pf = self.P, self.P // 2 + 1
         with torch.autocast(device_type=device_type_of(x), enabled=False):
             x = x.float()
             B, C, H, W = x.shape
-            P = self.P
-            pads, Hp, Wp, s = footprint_geometry(H, W, P, self.overlap)
-            cols = F.unfold(safe_pad(x, pads), P, stride=s)              # (B, C*P*P, L)
-            L = cols.shape[-1]
-            patches = cols.view(B, C, P, P, L) * self.win.view(1, 1, P, P, 1)
-            X = torch.fft.rfft2(patches, dim=(2, 3))                    # (B,C,P,Pf,L)
-            gain = self.beta.clamp(-4.0, 4.0).exp().view(1, C, P, -1, 1)
-            if self.adaptive:
-                pw = X.real ** 2 + X.imag ** 2
-                ac = pw * (1.0 - self.dc_mask.view(1, 1, P, -1, 1))
-                E = ac.sum((2, 3), keepdim=True) / (P * (P // 2 + 1) - 1) + 1e-8
-                lam = F.softplus(self.lam_raw).view(1, C, P, -1, 1)
-                G = pw / (pw + lam * E)
-                dcm = self.dc_mask.view(1, 1, P, -1, 1)
-                G = G * (1.0 - dcm) + dcm
-                gain = G * gain
-            Y = X * gain
-            y = torch.fft.irfft2(Y, s=(P, P), dim=(2, 3)) * self.win.view(1, 1, P, P, 1)
-            y = F.fold(y.reshape(B, C * P * P, L), (Hp, Wp), P, stride=s)
-            y = y / fold_normalizer(Hp, Wp, P, s, self.win.reshape(-1) ** 2, f"stft{int(self.overlap)}")
+            if self.mode == "overlap":
+                pads, Hp, Wp, s = footprint_geometry(H, W, P, True)
+                cols = F.unfold(safe_pad(x, pads), P, stride=s)                 # (B, C*P*P, L)
+                L = cols.shape[-1]
+                patches = (cols.view(B, C, P, P, L) * self.win.view(1, 1, P, P, 1)).permute(0, 1, 4, 2, 3)
+                X = torch.fft.rfft2(patches, dim=(-2, -1))                       # (B,C,L,P,Pf)
+                gain = self._gain(X, (1, C, 1, P, Pf))
+                y = torch.fft.irfft2(X * gain, s=(P, P), dim=(-2, -1)) * self.win.view(1, 1, 1, P, P)
+                y = F.fold(y.permute(0, 1, 3, 4, 2).reshape(B, C * P * P, L), (Hp, Wp), P, stride=s)
+                y = y / fold_normalizer(Hp, Wp, P, s, self.win.reshape(-1) ** 2, "stft_sqrthann")
+                grid = ((Hp - P) // s + 1, (Wp - P) // s + 1)
+            else:
+                pads, Hp, Wp = window_partition_geometry(H, W, P, self.shift)
+                nH, nW = Hp // P, Wp // P
+                patches = safe_pad(x, pads).view(B, C, nH, P, nW, P).permute(0, 1, 2, 4, 3, 5)
+                X = torch.fft.rfft2(patches, dim=(-2, -1))                       # (B,C,nH,nW,P,Pf)
+                gain = self._gain(X, (1, C, 1, 1, P, Pf))
+                y = torch.fft.irfft2(X * gain, s=(P, P), dim=(-2, -1))
+                y = y.permute(0, 1, 2, 4, 3, 5).reshape(B, C, Hp, Wp)
+                grid = (nH, nW)
+                L = nH * nW
             y = y[..., pads[2]:pads[2] + H, pads[0]:pads[0] + W]
-            self.extra_macs = int(B * C * L * (2 * 1.25 * P * P * math.log2(P * P) + 6 * P * (P // 2 + 1)))
+            self.extra_macs = int(B * C * L * (2 * 1.25 * P * P * math.log2(P * P) + 6 * P * Pf))
             if self.capture:
-                g = gain.expand(B, C, P, gain.shape[3], L) if gain.shape[0] == 1 else gain
-                nH, nW = (Hp - P) // s + 1, (Wp - P) // s + 1
-                r = self.radius
+                g = gain.reshape(gain.shape[0], C, -1, P, Pf)
+                if g.shape[0] == 1:
+                    g = g.expand(B, C, L, P, Pf)
                 bands = []
                 for lo, hi in ((1e-6, 0.3), (0.3, 0.65), (0.65, 1.01)):
-                    m = ((r > lo) & (r <= hi)).float().view(1, 1, P, -1, 1)
-                    bands.append(((g * m).sum((2, 3)) / m.sum()).mean(1).view(B, nH, nW))
-                self.stash(spectrum=g.mean((0, 1, 4)), bands=torch.stack(bands, 1), radius=r)
+                    m = ((self.radius > lo) & (self.radius <= hi)).float()
+                    bands.append(((g * m).sum((-2, -1)) / m.sum()).mean(1).view(B, *grid))
+                self.stash(spectrum=g.mean((0, 1, 2)), bands=torch.stack(bands, 1), radius=self.radius)
         return y.to(dt)
 
 
@@ -1279,7 +1384,8 @@ class GatedFFN(nn.Module):
     """Restormer's GDFN skeleton. With an STFTWienerGate on the VALUE branch it becomes SW-FFN
     ('dual-domain' gating): a spatial GELU gate times a spectrally Wiener-filtered value."""
 
-    def __init__(self, dim: int, expansion: float = 2.66, spectral: str = "none", patch: int = 8):
+    def __init__(self, dim: int, expansion: float = 2.66, spectral: str = "none", patch: int = 8,
+                 stft_mode: str = "shift", shift: bool = False):
         super().__init__()
         hidden = int(dim * expansion)
         self.project_in = nn.Conv2d(dim, hidden * 2, 1, bias=False)
@@ -1287,11 +1393,11 @@ class GatedFFN(nn.Module):
         self.project_out = nn.Conv2d(hidden, dim, 1, bias=False)
         self.spectral = None
         if spectral == "swffn":
-            self.spectral = STFTWienerGate(hidden, patch, adaptive=True, overlap=True)
+            self.spectral = STFTWienerGate(hidden, patch, adaptive=True, mode=stft_mode, shift=shift)
         elif spectral == "swffn_static":
-            self.spectral = STFTWienerGate(hidden, patch, adaptive=False, overlap=True)
+            self.spectral = STFTWienerGate(hidden, patch, adaptive=False, mode=stft_mode, shift=shift)
         elif spectral == "dffn_static":
-            self.spectral = STFTWienerGate(hidden, patch, adaptive=False, overlap=False)
+            self.spectral = STFTWienerGate(hidden, patch, adaptive=False, mode="fixed")
 
     def forward(self, x):
         g, v = self.dw(self.project_in(x)).chunk(2, dim=1)
@@ -1526,7 +1632,7 @@ def mixer_kind_for(cfg: Config, block_idx: int) -> str:
     return m
 
 
-def build_mixer(kind: str, dim: int, level: int, block_idx: int, cfg: Config) -> nn.Module:
+def build_mixer(kind: str, dim: int, level: int, block_idx: int, cfg: Config, shift: bool = False) -> nn.Module:
     heads = cfg.heads[level]
     if kind == "osla":
         h = heads
@@ -1535,7 +1641,7 @@ def build_mixer(kind: str, dim: int, level: int, block_idx: int, cfg: Config) ->
         dil = cfg.osla_dilations[(block_idx // 2) % len(cfg.osla_dilations)]
         return OrientationSteeredLineAttention(dim, h, cfg.osla_samples, dil, cfg.osla_steer, cfg.osla_fan, cfg.osla_rho)
     if kind == "flta":
-        return FootprintLockedTransposedAttention(dim, heads, cfg.flta_windows[level], cfg.flta_overlap)
+        return FootprintLockedTransposedAttention(dim, heads, cfg.flta_windows[level], cfg.flta_mode, shift)
     if kind == "mdta":
         return FootprintLockedTransposedAttention(dim, heads, global_mode=True)
     if kind == "kl_dina":
@@ -1544,7 +1650,7 @@ def build_mixer(kind: str, dim: int, level: int, block_idx: int, cfg: Config) ->
 
 
 def build_fusion(kind: str, c: int) -> nn.Module:
-    return {"lqc": lambda: QuadratureCoherenceFusion(c), "add": FusionAdd, "concat": lambda: FusionConcat(c),
+    return {"lqc": lambda: QuadratureCoherenceFusion(c, coh_channels=8), "add": FusionAdd, "concat": lambda: FusionConcat(c),
             "legacy": lambda: LegacySpectralCoherenceGatedFusion(c)}[kind]()
 
 
@@ -1558,10 +1664,13 @@ class SILVANet(nn.Module):
         def level(lv: int, n: int) -> nn.Sequential:
             if lv == 0 and cfg.level0_block == "local":
                 return nn.Sequential(*[LocalBlock(d[0], cfg.norm, cfg.ffn_expansion) for _ in range(n)])
-            blocks = []
+            blocks, n_flta = [], 0
             for i in range(n):
-                mixer = build_mixer(mixer_kind_for(cfg, i), d[lv], lv, i, cfg)
-                ffn = GatedFFN(d[lv], cfg.ffn_expansion, cfg.ffn if cfg.ffn != "gdfn" else "none", cfg.stft_patch)
+                kind = mixer_kind_for(cfg, i)
+                mixer = build_mixer(kind, d[lv], lv, i, cfg, shift=(n_flta % 2 == 1))
+                n_flta += kind == "flta"
+                ffn = GatedFFN(d[lv], cfg.ffn_expansion, cfg.ffn if cfg.ffn != "gdfn" else "none", cfg.stft_patch,
+                               cfg.stft_mode, shift=(i % 2 == 1))
                 blocks.append(SILVABlock(d[lv], mixer, ffn, cfg.norm, cfg.grad_checkpoint))
             return nn.Sequential(*blocks)
 
@@ -1760,6 +1869,65 @@ def restore_tta(model: nn.Module, x: torch.Tensor, cfg: Config) -> Tuple[torch.T
 # ==============================================================================
 # 10. EMA + TRAINER (iteration-based cosine schedule, progressive patches, safe resume)
 # ==============================================================================
+def dist_env() -> Tuple[int, int, int]:
+    """(rank, world_size, local_rank) from torchrun / spawn environment variables."""
+    return int(os.environ.get("RANK", 0)), int(os.environ.get("WORLD_SIZE", 1)), int(os.environ.get("LOCAL_RANK", 0))
+
+
+def is_dist() -> bool:
+    return torch.distributed.is_available() and torch.distributed.is_initialized()
+
+
+def setup_distributed(cfg: Config) -> Config:
+    rank, world, local = dist_env()
+    if world <= 1:
+        return cfg
+    use_cuda = cfg.device.startswith("cuda") and torch.cuda.is_available()
+    if use_cuda:
+        torch.cuda.set_device(local)
+        cfg = dataclasses.replace(cfg, device=f"cuda:{local}")
+    if not is_dist():
+        import datetime
+        torch.distributed.init_process_group("nccl" if use_cuda else "gloo", timeout=datetime.timedelta(minutes=90))
+    return cfg
+
+
+def teardown_distributed():
+    if is_dist():
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+
+
+def _ddp_entry(local_rank: int, world: int, cfg_dict: Dict[str, Any], port: int):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(local_rank),
+                      WORLD_SIZE=str(world), LOCAL_RANK=str(local_rank))
+    run(Config(**cfg_dict))
+
+
+def maybe_spawn_ddp(cfg: Config) -> bool:
+    """Hand training to one DDP process per GPU. True means the workers did the whole run (rank 0
+    also evaluated and wrote the report)."""
+    if cfg.mode not in ("full", "train", "ablate") or cfg.multi_gpu in ("off", "dp"):
+        return False
+    if dist_env()[1] > 1 or not (cfg.device.startswith("cuda") and torch.cuda.device_count() > 1):
+        return False
+    main_mod = sys.modules.get("__main__")
+    if _ddp_entry.__module__ == "__main__" and not getattr(main_mod, "__file__", None):
+        print("multi-GPU: code is running from a notebook cell, so DDP cannot spawn workers -> using DataParallel.\n"
+              "  For full DDP speed run:  !python silvanet.py --mode full ...   (or !torchrun --nproc_per_node=2 silvanet.py ...)")
+        return False
+    n = torch.cuda.device_count()
+    print(f"multi-GPU: launching DistributedDataParallel on {n} GPUs (global batch is split across GPUs)")
+    torch.multiprocessing.spawn(_ddp_entry, args=(n, asdict(cfg), cfg.ddp_port), nprocs=n, join=True)
+    return True
+
+
+def set_block_checkpointing(model: nn.Module, on: bool):
+    for m in model.modules():
+        if isinstance(m, SILVABlock):
+            m.checkpoint = on
+
+
 class ModelEMA:
     def __init__(self, model: nn.Module, decay: float):
         self.decay, self.updates = decay, 0
@@ -1811,8 +1979,27 @@ class Trainer:
         self.criterion = RestorationLoss(cfg)
         self.it, self.best = 0, -float("inf")
         self.history: Dict[str, List[Dict[str, float]]] = {"train": [], "val": []}
+        self.rank, self.world, self.local = dist_env()
+        self.dist = is_dist() and self.world > 1
+        self.is_main = self.rank == 0
         if cfg.resume:
             self._resume()
+        # ---- multi-GPU wrapping (after resume so every rank starts from the same state)
+        self.train_model, self.mode = model, "single"
+        if self.dist:
+            self.train_model = nn.parallel.DistributedDataParallel(
+                model, device_ids=[self.local] if self.dev.type == "cuda" else None, broadcast_buffers=False,
+                find_unused_parameters=bool(cfg.uncertainty_head and cfg.lambda_nll <= 0))
+            self.mode = f"DDP x{self.world}"
+        elif self.dev.type == "cuda" and torch.cuda.device_count() > 1 and cfg.multi_gpu in ("auto", "dp"):
+            self.train_model = nn.DataParallel(model)
+            self.mode = f"DataParallel x{torch.cuda.device_count()}"
+        if cfg.compile:
+            try:
+                self.train_model = torch.compile(self.train_model)
+                self.mode += "+compile"
+            except Exception as e:
+                print(f"  torch.compile unavailable ({str(e)[:120]}); continuing eager.")
 
     # ---- schedule ----
     def lr_at(self, it: int) -> float:
@@ -1835,15 +2022,22 @@ class Trainer:
     def _loader(self, patch: int, batch: int, n_iters: int, seed: int) -> DataLoader:
         for ds in self.data.train:
             ds.patch = patch
+        if self.dist:  # the configured batch is GLOBAL: each rank takes its share
+            batch = max(1, batch // self.world)
+            seed = seed + 7919 * self.rank
         concat = torch.utils.data.ConcatDataset(self.data.train)
         sampler = BalancedInfiniteSampler([len(d) for d in self.data.train], n_iters * batch, seed)
-        kw = dict(num_workers=self.cfg.num_workers, pin_memory=self.dev.type == "cuda", drop_last=True)
-        if self.cfg.num_workers > 0:
+        workers = max(1, self.cfg.num_workers // self.world) if (self.dist and self.cfg.num_workers > 0) else self.cfg.num_workers
+        kw = dict(num_workers=workers, pin_memory=self.dev.type == "cuda", drop_last=True,
+                  persistent_workers=workers > 0)
+        if workers > 0:
             kw["prefetch_factor"] = 4
         return DataLoader(concat, batch_size=batch, sampler=sampler, **kw)
 
     # ---- checkpoints ----
     def _save(self, name: str, ema_only: bool = False, val: Optional[float] = None):
+        if not self.is_main:
+            return
         path = os.path.join(self.run_dir, name)
         state = {"model": self.ema.shadow.state_dict(), "iter": self.it, "val_psnr": val,
                  "config": asdict(self.cfg)} if ema_only else {
@@ -1892,6 +2086,30 @@ class Trainer:
             vals.append(float(psnr_t(quantize8(out), clean.to(self.dev))))
         return float(np.mean(vals))
 
+    def _step(self, deg: torch.Tensor, clean: torch.Tensor, lr: float):
+        """One optimisation step. Returns (pred, loss, logs) or None when the step was skipped."""
+        c = self.cfg
+        for g in self.opt.param_groups:
+            g["lr"] = lr
+        with torch.autocast(device_type=self.dev.type, dtype=self.amp_dtype, enabled=self.use_amp):
+            pred, aux = self.train_model(deg, return_aux=True)
+        loss, logs = self.criterion(pred, clean, aux)
+        self.opt.zero_grad(set_to_none=True)
+        finite = torch.isfinite(loss.detach()).float()
+        if self.dist:  # every rank must take the same decision, or DDP deadlocks
+            torch.distributed.all_reduce(finite, op=torch.distributed.ReduceOp.MIN)
+        if finite.item() < 1:
+            return None
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.opt)
+        if c.grad_clip > 0:
+            torch.nn.utils.clip_grad_norm_(self.main_params, c.grad_clip)
+            if self.head_params:
+                torch.nn.utils.clip_grad_norm_(self.head_params, 1.0)
+        self.scaler.step(self.opt)
+        self.scaler.update()
+        return pred, loss, logs
+
     def train(self):
         c = self.cfg
         if self.it >= c.total_iters:
@@ -1902,54 +2120,61 @@ class Trainer:
         if not self.data.train:
             print("\nNo training data found; skipping training.")
             return
-        print(f"\n=== Training {c.run_name}: iters {self.it}->{c.total_iters}, AMP={self.use_amp} ({self.amp_dtype}) ===")
+        if self.is_main:
+            print(f"\n=== Training {c.run_name}: iters {self.it}->{c.total_iters}, AMP={self.use_amp} ({self.amp_dtype}), "
+                  f"{self.mode}, grad_checkpoint={c.grad_checkpoint} ===")
         if self.dev.type == "cuda":
             torch.backends.cudnn.benchmark = True
         self.model.train()
-        bad_steps, t_last, n_since = 0, time.time(), 0
+        bad_steps, t_last, n_since, t_data = 0, time.time(), 0, 0.0
         while self.it < c.total_iters:
             si, patch, batch, end = self.stage_at(self.it)
             loader = self._loader(patch, batch, end - self.it, c.seed + self.it)
-            pbar = tqdm(total=end - self.it, desc=f"stage{si} p{patch} b{batch}", leave=False)
+            pbar = tqdm(total=end - self.it, desc=f"stage{si} p{patch} b{batch}", leave=False, disable=not self.is_main)
+            t_fetch = time.time()
             for deg, clean in loader:
+                t_data += time.time() - t_fetch
                 deg, clean = deg.to(self.dev, non_blocking=True), clean.to(self.dev, non_blocking=True)
                 lr = self.lr_at(self.it)
-                for g in self.opt.param_groups:
-                    g["lr"] = lr
-                with torch.autocast(device_type=self.dev.type, dtype=self.amp_dtype, enabled=self.use_amp):
-                    pred, aux = self.model(deg, return_aux=True)
-                loss, logs = self.criterion(pred, clean, aux)
-                self.opt.zero_grad(set_to_none=True)
-                if not torch.isfinite(loss):
+                try:
+                    res = self._step(deg, clean, lr)
+                except RuntimeError as e:
+                    if not _is_oom(e) or self.dist or c.grad_checkpoint:
+                        raise
+                    self.opt.zero_grad(set_to_none=True)
+                    torch.cuda.empty_cache()
+                    set_block_checkpointing(self.model, True)
+                    self.cfg = c = dataclasses.replace(c, grad_checkpoint=True)
+                    print(f"  OOM at patch {patch} batch {batch}: enabled gradient checkpointing and retrying.")
+                    t_fetch = time.time()
+                    continue
+                if res is None:
                     bad_steps += 1
                     if bad_steps > 20:
                         raise RuntimeError("20 consecutive non-finite losses: aborting (inspect lr / data).")
+                    t_fetch = time.time()
                     continue
+                pred, loss, logs = res
                 bad_steps = 0
-                self.scaler.scale(loss).backward()
-                self.scaler.unscale_(self.opt)
-                if c.grad_clip > 0:
-                    torch.nn.utils.clip_grad_norm_(self.main_params, c.grad_clip)
-                    if self.head_params:
-                        torch.nn.utils.clip_grad_norm_(self.head_params, 1.0)
-                self.scaler.step(self.opt)
-                self.scaler.update()
-                self.ema.update(self.model)
+                if self.is_main:
+                    self.ema.update(self.model)
                 self.it += 1
                 n_since += 1
-                if pbar is not None and hasattr(pbar, "update"):
+                if hasattr(pbar, "update"):
                     pbar.update(1)
-                if self.it % c.log_every == 0 or self.it == 1:
+                if self.is_main and (self.it % c.log_every == 0 or self.it == 1):
                     with torch.no_grad():
                         bpsnr = float(psnr_t(pred.detach().float().clamp(0, 1), clean).mean())
                     dt = time.time() - t_last
                     rec = dict(iter=self.it, lr=lr, loss=float(loss.detach()), psnr_batch=bpsnr,
-                               it_per_s=n_since / max(dt, 1e-6), patch=patch, batch=batch, **logs)
+                               it_per_s=n_since / max(dt, 1e-6), data_frac=t_data / max(dt, 1e-6),
+                               patch=patch, batch=batch, **logs)
                     self.history["train"].append(rec)
-                    t_last, n_since = time.time(), 0
+                    t_last, n_since, t_data = time.time(), 0, 0.0
                     if hasattr(pbar, "set_postfix"):
-                        pbar.set_postfix(loss=f"{rec['loss']:.4f}", psnr=f"{bpsnr:.2f}", lr=f"{lr:.1e}")
-                if self.it % c.val_every == 0 or self.it == c.total_iters:
+                        pbar.set_postfix(loss=f"{rec['loss']:.4f}", psnr=f"{bpsnr:.2f}", lr=f"{lr:.1e}",
+                                         data=f"{100 * rec['data_frac']:.0f}%")
+                if self.is_main and (self.it % c.val_every == 0 or self.it == c.total_iters):
                     v = self.validate()
                     self.model.train()
                     self.history["val"].append(dict(iter=self.it, psnr=v))
@@ -1960,14 +2185,17 @@ class Trainer:
                     save_json(self.history, os.path.join(self.run_dir, "history.json"))
                 if self.it % c.ckpt_every == 0:
                     self._save("latest.pth")
+                t_fetch = time.time()
                 if self.it >= end:
                     break
             if hasattr(pbar, "close"):
                 pbar.close()
+            del loader
         self._save("latest.pth")
-        if not os.path.exists(os.path.join(self.run_dir, "best_ema.pth")):
-            self._save("best_ema.pth", ema_only=True)
-        save_json(self.history, os.path.join(self.run_dir, "history.json"))
+        if self.is_main:
+            if not os.path.exists(os.path.join(self.run_dir, "best_ema.pth")):
+                self._save("best_ema.pth", ema_only=True)
+            save_json(self.history, os.path.join(self.run_dir, "history.json"))
 
 
 # ==============================================================================
@@ -2301,18 +2529,18 @@ class Explainer:
                 th, co = m["theta"][0, 0].numpy(), m["coherence"][0, 0].numpy()
                 fh, fw = th.shape
                 scale = H / fh
-                _imshow(ax[r, 0], _np_img(base[0]), f"{n}\nsampling lines (head 0: red, head H/2: cyan)")
+                _imshow(ax[r, 0], _np_img(base[0]), f"{n}\nsteered line samples (red: top-weighted head, cyan: 2nd)")
                 step = max(1, fh // 8)
-                ang = m["angles"][0].numpy()
-                t = m["t"].numpy()
-                nh = ang.shape[0]
+                wts = m["weights"][0].numpy()                      # (h, fh, fw) steering weights
+                offs = m["offsets"]
                 for yy in range(step // 2, fh, step):
                     for xx in range(step // 2, fw, step):
-                        for hh, col in ((0, "r"), (nh // 2, "c")):
-                            a = ang[hh, yy, xx]
-                            px = (xx + t * math.cos(a) + 0.5) * scale
-                            py = (yy + t * math.sin(a) + 0.5) * scale
-                            ax[r, 0].plot(px, py, "-", color=col, lw=0.8, alpha=0.9)
+                        order = np.argsort(-wts[:, yy, xx])
+                        for hh, col in ((order[0], "r"), (order[min(1, len(order) - 1)], "c")):
+                            pts = np.array(offs[hh], dtype=np.float32)
+                            px = (xx + pts[:, 1] + 0.5) * scale
+                            py = (yy + pts[:, 0] + 0.5) * scale
+                            ax[r, 0].plot(px, py, "-", color=col, lw=0.8 * float(wts[hh, yy, xx]) + 0.2, alpha=0.9)
                             ax[r, 0].plot(px, py, ".", color=col, ms=1.5)
                 ax[r, 0].set_xlim(0, W); ax[r, 0].set_ylim(H, 0)
                 _imshow(ax[r, 1], _hsv_orientation(th, co), "orientation (hue) x coherence (value)")
@@ -2609,8 +2837,8 @@ def build_tables(R: Dict[str, Any], ablation: Optional[Dict[str, Any]]) -> List[
                  _f(V2_LOGGED["ms_256"], 1), "—", "—", "—"],
                 ["**SILVANet (ours)**", _f(comp.get("params_M")), _f(comp.get("gmacs_128")), _f(comp.get("gmacs_256")),
                  lat("latency_256_fp32"), lat("latency_256_amp"), lat("latency_720p_amp"), mem("latency_720p_amp")]]
-        tables.append(("Complexity. MACs count convolutions, matmuls and einsums (FlopCounterMode) plus analytic FFT, "
-                       "grid-sample and attention products. *v2 thop lower bound. Latency at batch 1 on the evaluation GPU.",
+        tables.append(("Complexity. MACs count convolutions, matmuls and einsums (FlopCounterMode) plus analytic FFT "
+                       "and attention products. *v2 thop lower bound. Latency at batch 1 on the evaluation GPU.",
                        ["Model", "Params (M)", "GMACs@128", "GMACs@256", "ms@256 fp32", "ms@256 AMP", "ms@720p AMP", "Mem@720p (GB)"],
                        rows, "tab:complexity"))
 
@@ -2806,9 +3034,11 @@ ABLATIONS: Dict[str, Dict[str, Any]] = {
     "OSLA w/o structure-tensor steering": {"osla_steer": False},
     "OSLA w/o head fan": {"osla_fan": False},
     "FLTA -> global MDTA (Restormer)": {"mixer": "alternate_mdta"},
-    "FLTA w/o overlap blending": {"flta_overlap": False},
+    "FLTA w/o window shift": {"flta_mode": "fixed"},
+    "FLTA Hann-overlap windows (4x cost)": {"flta_mode": "overlap"},
     "SW-FFN -> GDFN (Restormer)": {"ffn": "gdfn"},
     "SW-FFN w/o Wiener adaptivity": {"ffn": "swffn_static"},
+    "SW-FFN WOLA overlap (4x cost)": {"stft_mode": "overlap"},
     "SW-FFN -> DFFN-style (FFTformer)": {"ffn": "dffn_static"},
     "LQC -> additive skip": {"skip_fusion": "add"},
     "LQC -> concat skip": {"skip_fusion": "concat"},
@@ -2845,11 +3075,15 @@ def run_ablations(cfg: Config) -> Dict[str, Any]:
                                    progressive=((1.0, cfg.ablation_patch, cfg.ablation_batch),),
                                    val_every=max(1, cfg.ablation_iters // 4), ckpt_every=max(1, cfg.ablation_iters // 4),
                                    run_name=f"{cfg.run_name}_abl_{_slug(name)}", tta=False)
-        print(f"\n######## ablation: {name}  {over}")
+        main_rank = dist_env()[0] == 0
+        if main_rank:
+            print(f"\n######## ablation: {name}  {over}")
         set_seed(cfg.seed, cfg.deterministic)
         model = SILVANet(acfg).to(acfg.device)
-        comp = benchmark(model, acfg, quick=True)
+        comp = benchmark(model, acfg, quick=True) if main_rank else {}
         Trainer(acfg, model, data, acfg.run_dir).train()
+        if not main_rank:  # other ranks go straight to the next ablation (DDP init waits for rank 0)
+            continue
         load_best(model, acfg.run_dir)
         row = dict(name=name, overrides=over, params_M=comp["params_M"], gmacs_128=comp["gmacs_128"])
         if data.val is not None:
@@ -2958,6 +3192,70 @@ def run_smoke(cfg: Config) -> Dict[str, Any]:
 # ==============================================================================
 # 17. MAIN
 # ==============================================================================
+def run_profile(cfg: Config, data: TaskData, model: nn.Module) -> Dict[str, Any]:
+    """--mode profile: measures, on THIS GPU, (a) data-loader throughput, (b) the training step
+    time at the first progressive stage, (c) forward time per module type. Use it to tell whether
+    you are GPU-bound or input-bound before launching a 12 h run."""
+    dev = torch.device(cfg.device)
+    _, patch, batch = cfg.progressive[0]
+    use_amp, dt = amp_settings(cfg)
+    out: Dict[str, Any] = {"patch": patch, "batch": batch, "amp_dtype": str(dt)}
+    if data.train:
+        tr = Trainer(dataclasses.replace(cfg, resume=False), model, data, os.path.join(cfg.run_dir, "_profile"))
+        loader = tr._loader(patch, batch, 30, cfg.seed)
+        it = iter(loader)
+        next(it)
+        t0 = time.time()
+        for _ in range(20):
+            next(it)
+        out["data_s_per_batch"] = (time.time() - t0) / 20
+        x = torch.rand(batch, cfg.in_channels, patch, patch, device=dev)
+        y = torch.rand(batch, 3, patch, patch, device=dev)
+        for _ in range(3):
+            tr._step(x, y, cfg.lr)
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.time()
+        for _ in range(10):
+            tr._step(x, y, cfg.lr)
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        out["gpu_s_per_step"] = (time.time() - t0) / 10
+        out["peak_mem_gb"] = torch.cuda.max_memory_allocated() / 1e9 if dev.type == "cuda" else float("nan")
+    times: Dict[str, float] = {}
+    hooks = []
+    def pre(m, i):
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        m._t0 = time.time()
+    def post(m, i, o):
+        if dev.type == "cuda":
+            torch.cuda.synchronize()
+        times[type(m).__name__] = times.get(type(m).__name__, 0.0) + time.time() - m._t0
+    kinds = (OrientationSteeredLineAttention, FootprintLockedTransposedAttention, STFTWienerGate, GatedFFN,
+             QuadratureCoherenceFusion, LocalBlock, OrientationField, LayerNorm2d)
+    for m in model.modules():
+        if isinstance(m, kinds):
+            hooks += [m.register_forward_pre_hook(pre), m.register_forward_hook(post)]
+    model.eval()
+    with torch.no_grad(), torch.autocast(device_type=dev.type, dtype=dt, enabled=use_amp):
+        xx = torch.rand(batch, cfg.in_channels, patch, patch, device=dev)
+        model(xx)
+        times.clear()
+        model(xx)
+    for h in hooks:
+        h.remove()
+    out["forward_ms_by_module (inclusive)"] = {k: round(v * 1000, 2) for k, v in sorted(times.items(), key=lambda kv: -kv[1])}
+    print("\n=== Profile ===")
+    print(json.dumps(out, indent=2))
+    if "gpu_s_per_step" in out:
+        bound = "INPUT-bound (raise num_workers / pre-tile data)" if out["data_s_per_batch"] > out["gpu_s_per_step"] else "GPU-bound"
+        print(f"-> {out['gpu_s_per_step']:.3f} s/step on GPU vs {out['data_s_per_batch']:.3f} s/batch from the loader: {bound}. "
+              f"Projected {cfg.total_iters} iters at this stage: {cfg.total_iters * max(out['gpu_s_per_step'], out['data_s_per_batch']) / 3600:.1f} h")
+    save_json(out, os.path.join(cfg.run_dir, "profile.json"))
+    return out
+
+
 def run(cfg: Config) -> Dict[str, Any]:
     set_seed(cfg.seed, cfg.deterministic)
     ensure_dir(cfg.run_dir)
@@ -2966,22 +3264,37 @@ def run(cfg: Config) -> Dict[str, Any]:
     if cfg.mode == "report":
         write_report(cfg)
         return {}
+    if maybe_spawn_ddp(cfg):  # one process per GPU did the whole run; rank 0 wrote everything
+        return load_json(os.path.join(cfg.run_dir, "results.json"), {}) or {}
+    cfg = setup_distributed(cfg)
+    rank, world, _ = dist_env()
+    main_rank = rank == 0
     if cfg.mode == "ablate":
         store = run_ablations(cfg)
-        write_report(cfg)
+        teardown_distributed()
+        if main_rank:
+            write_report(cfg)
         return store
-    save_json(asdict(cfg), os.path.join(cfg.run_dir, "config.json"))
-    need_train = cfg.mode in ("full", "train")
+    if main_rank:
+        save_json(asdict(cfg), os.path.join(cfg.run_dir, "config.json"))
+    need_train = cfg.mode in ("full", "train", "profile")
     data = build_task_data(cfg, need_train=need_train)
     model = SILVANet(cfg).to(cfg.device)
-    R: Dict[str, Any] = load_json(os.path.join(cfg.run_dir, "results.json"), {}) or {}
+    if cfg.mode == "profile":
+        return run_profile(cfg, data, model)
+    R: Dict[str, Any] = (load_json(os.path.join(cfg.run_dir, "results.json"), {}) or {}) if main_rank else {}
     R["config"] = asdict(cfg)
-    R["complexity"] = benchmark(model, cfg, quick=cfg.mode == "train")
+    if main_rank:
+        R["complexity"] = benchmark(model, cfg, quick=cfg.mode == "train")
     if cfg.mode == "benchmark":
         save_json(R, os.path.join(cfg.run_dir, "results.json"))
         return R
     if need_train:
         Trainer(cfg, model, data, cfg.run_dir).train()
+    if world > 1:  # evaluation/explainability run on rank 0 only; the other GPUs are released
+        teardown_distributed()
+        if not main_rank:
+            return {}
     R["weights"] = load_best(model, cfg.run_dir)
     model.eval()
     if cfg.mode in ("full", "eval"):

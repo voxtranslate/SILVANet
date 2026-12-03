@@ -21,9 +21,9 @@ def tiny_cfg(**kw):
 
 
 # ---------------------------------------------------------------- signal-processing invariants
-@pytest.mark.parametrize("overlap", [True, False])
-def test_stft_gate_perfect_reconstruction(overlap):
-    g = S.STFTWienerGate(5, 8, adaptive=False, overlap=overlap)
+@pytest.mark.parametrize("mode,shift", [("overlap", False), ("fixed", False), ("shift", True), ("shift", False)])
+def test_stft_gate_perfect_reconstruction(mode, shift):
+    g = S.STFTWienerGate(5, 8, adaptive=False, mode=mode, shift=shift)
     x = torch.randn(2, 5, 37, 29)
     with torch.no_grad():
         assert torch.allclose(g(x), x, atol=1e-5)
@@ -56,9 +56,12 @@ def _embed(small, big_hw, off):
 @pytest.mark.parametrize("name,ctor,local", [
     ("LayerNorm2d", lambda: S.LayerNorm2d(8), True),
     ("GroupNorm(1,C) [v2]", lambda: torch.nn.GroupNorm(1, 8), False),
-    ("FLTA", lambda: S.FootprintLockedTransposedAttention(8, 2, window=8, overlap=True), True),
+    ("FLTA shift", lambda: S.FootprintLockedTransposedAttention(8, 2, window=8, mode="shift", shift=True), True),
+    ("FLTA fixed", lambda: S.FootprintLockedTransposedAttention(8, 2, window=8, mode="fixed"), True),
+    ("FLTA overlap", lambda: S.FootprintLockedTransposedAttention(8, 2, window=8, mode="overlap"), True),
     ("MDTA [Restormer]", lambda: S.FootprintLockedTransposedAttention(8, 2, global_mode=True), False),
-    ("STFT-Wiener gate", lambda: S.STFTWienerGate(8, 8, adaptive=True, overlap=True), True),
+    ("STFT-Wiener gate shift", lambda: S.STFTWienerGate(8, 8, adaptive=True, mode="shift", shift=True), True),
+    ("STFT-Wiener gate overlap", lambda: S.STFTWienerGate(8, 8, adaptive=True, mode="overlap"), True),
     ("OSLA", lambda: S.OrientationSteeredLineAttention(8, 4, samples=5, dilation=1), True),
 ])
 def test_footprint_locality(name, ctor, local):
@@ -263,3 +266,38 @@ def test_precrop_large_images(tmp_path):
     assert len(out) == 4 and all(o.group == "g" for o in out)
     again = S.precrop_large([S.Sample((p_deg,), p_gt, "g")], str(tmp_path / "cache"), tile=512, max_mp=1.0)
     assert [o.clean for o in again] == [o.clean for o in out]  # cached, not regenerated
+
+
+def test_osla_steering_weights_and_offsets():
+    m = S.OrientationSteeredLineAttention(16, 4, samples=7, dilation=2)
+    assert all(len(o) == 7 and (0, 0) in o for o in m.offsets)          # centre sample present
+    assert m.offsets[0] == [(0, -6), (0, -4), (0, -2), (0, 0), (0, 2), (0, 4), (0, 6)]   # head 0: horizontal
+    assert all(dx == 0 for dy, dx in m.offsets[2])                       # head 2 (90 deg): vertical
+    x = torch.zeros(1, 16, 32, 32)
+    x[..., :, ::4] = 1.0                                                 # vertical stripes -> horizontal gradient
+    w, theta, coh = m.steering(x)
+    assert torch.allclose(w.mean(1), torch.ones_like(w.mean(1)), atol=1e-5)  # mean weight 1
+    centre = w[0, :, 16, 16]
+    assert int(centre.argmax()) == 0 and float(coh[0, 0, 16, 16]) > 0.9    # steered to the gradient direction
+
+
+def test_ddp_two_process_training_on_cpu(tmp_path):
+    """Exercises the real multi-GPU code path (DDP wrapping, per-rank batches/seeds, collective
+    finite-loss check, rank-0-only validation/checkpointing/evaluation) with the gloo backend."""
+    import dataclasses as dc
+    import socket
+    import torch.multiprocessing as mp
+    root = S.make_synthetic_datasets(str(tmp_path / "data"), n_seq=2, per_seq=5, n_test=2, size=64)
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    cfg = tiny_cfg(mode="full", task="deblur", work_dir=str(tmp_path / "runs"), run_name="ddp",
+                   kaggle_input_root=root, path_gopro=os.path.join(root, "Gopro"), path_hide=os.path.join(root, "HIDE"),
+                   total_iters=6, warmup_iters=2, progressive=((1.0, 32, 4),), val_every=3, ckpt_every=3, log_every=1,
+                   val_images=2, val_crop=32, explain_samples=0, erf_images=1, explain_crop=32, lam_steps=2,
+                   save_images=0, consistency_footprints=(32,), multi_gpu="ddp")
+    mp.spawn(S._ddp_entry, args=(2, dc.asdict(cfg), port), nprocs=2, join=True)
+    R = S.load_json(os.path.join(cfg.run_dir, "results.json"))
+    assert R and "GoPro" in R["tests"] and os.path.exists(os.path.join(cfg.run_dir, "best_ema.pth"))
+    ck = torch.load(os.path.join(cfg.run_dir, "latest.pth"), map_location="cpu", weights_only=False)
+    assert ck["iter"] == 6

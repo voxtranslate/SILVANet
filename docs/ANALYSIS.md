@@ -4,7 +4,7 @@ This document explains every change from `legacy/sina_net_v2.py` (the code that 
 Kaggle log) to `silvanet.py`.
 
 **Honesty note.** Nothing here has been trained on a GPU yet. The code is verified on CPU by
-45 unit tests and an end-to-end synthetic smoke run. Every number in the final tables must come
+54 unit tests (including a real 2-process DDP run on the gloo backend) and an end-to-end synthetic smoke run. Every number in the final tables must come
 from your own Kaggle run. The design targets the documented failure modes of Restormer, and the
 ablation suite measures whether each component actually pays for itself.
 
@@ -35,9 +35,9 @@ ablation suite measures whether each component actually pays for itself.
 
 | Restormer limitation | Evidence | SILVANet component | Closest prior art and the difference |
 |---|---|---|---|
-| MDTA is *channel* attention: one spatially invariant C x C mixing matrix per head, with no content-adaptive spatial aggregation and no notion of direction. Motion blur and rain streaks are oriented line processes. | Stripformer, DiNAT-IR and HOGformer all add spatial or orientation cues on top of Restormer-style backbones. | **N1 OSLA**, Orientation-Steered Line Attention. Each head attends over K bilinear samples on a line at angle theta(x) + h*pi/H + delta_h, where theta comes from the Di Zenzo multichannel structure tensor of the features (parameter-free, no gradient). The heads form a star neighbourhood that rotates with the local structure. Cost is O(HW*K) instead of O(HW*k^2). | Stripformer uses fixed H/V strips. Deformable attention learns offsets, which can collapse or drift. Neighbourhood attention uses isotropic windows. HOGformer uses HOG statistics inside attention, and Gabformer guides attention with Gabor filters. None of them **steer the sampling geometry** with an analytic orientation field plus a rotation-equivariant head fan, as far as our Dec-2026 search found. |
-| Global statistics differ between 128-384px training patches and full-resolution test images (train/test inconsistency). | TLC: +0.65 dB for Restormer on GoPro *without retraining*, by localising the statistics at test time. | **N2 FLTA**, Footprint-Locked Transposed Attention. MDTA's covariance attention is estimated on fixed win x win footprints (stride win/2), and the outputs are blended with a periodic-Hann partition of unity (sums to exactly 1, so seamless). Train and test see the same function by construction. | TLC converts global ops to local ones **only at test time**, which is a post-hoc mismatch. HAT/Swin use spatial window attention, not channel covariance, and partition hard. FLTA locks the footprint during training as well and blends smoothly. |
-| Processing is frequency-agnostic. Blur attenuates bands; rain and noise add bands. | FFTformer (CVPR'23) gains about 1 dB over Restormer on GoPro with patch-FFT attention and FFN. | **N3 SW-FFN**, Short-Time-Fourier Wiener FFN. The value branch of the gated FFN goes through an overlapping WOLA STFT (sqrt-Hann, 50% overlap, perfect reconstruction, unit-tested). Each channel, frequency and patch gets a scale-invariant learned Wiener gain G = \|X\|^2 / (\|X\|^2 + lambda_cf E_patch), multiplied by a learned boost exp(beta_cf). The boost lets blur-attenuated bands be re-amplified, while G suppresses rain and noise bands content-adaptively. | FFTformer's DFFN uses static weights on **non-overlapping** 8x8 patches (block artifacts, not content-adaptive). "Pushing the limits of the Wiener filter" uses overlapping-block Wiener denoising with a learned noise level, at pixel level and not inside a transformer FFN. The ablations isolate overlap (`swffn_static`) and adaptivity (`dffn_static`). |
+| MDTA is *channel* attention: one spatially invariant C x C mixing matrix per head, with no content-adaptive spatial aggregation and no notion of direction. Motion blur and rain streaks are oriented line processes. | Stripformer, DiNAT-IR and HOGformer all add spatial or orientation cues on top of Restormer-style backbones. | **N1 OSLA**, Orientation-Steered Line Attention (steerable form). Head h attends over K samples on a digital line at the fixed basis angle h*pi/H; the heads form a rotation-equivariant fan. Per pixel, the fan is steered by the Di Zenzo structure-tensor orientation theta(x) and coherence c(x), following steerable-filter theory: w_h = H * softmax_h(kappa * c * cos 2(theta - phi_h) + b_h). Samples are integer shifts (no grid_sample). Cost is O(HW*K). | Stripformer uses fixed H/V strips. Deformable attention learns offsets, which can collapse or drift. Neighbourhood attention uses isotropic windows. HOGformer uses HOG statistics inside attention, and Gabformer guides attention with Gabor filters. None of them **steer the sampling geometry** with an analytic orientation field plus a rotation-equivariant head fan, as far as our Dec-2026 search found. |
+| Global statistics differ between 128-384px training patches and full-resolution test images (train/test inconsistency). | TLC: +0.65 dB for Restormer on GoPro *without retraining*, by localising the statistics at test time. | **N2 FLTA**, Footprint-Locked Transposed Attention. MDTA's covariance attention is estimated on fixed win x win footprints, so train and test see the same function by construction. Default: non-overlapping windows with a half-window grid offset on alternate blocks (reflect padding, no cyclic wrap). The `overlap` mode blends 50%-overlap windows with a periodic-Hann partition of unity (about 4x the cost; ablation). | TLC converts global ops to local ones **only at test time**, which is a post-hoc mismatch. HAT/Swin use spatial window attention, not channel covariance, and partition hard. FLTA locks the footprint during training as well and blends smoothly. |
+| Processing is frequency-agnostic. Blur attenuates bands; rain and noise add bands. | FFTformer (CVPR'23) gains about 1 dB over Restormer on GoPro with patch-FFT attention and FFN. | **N3 SW-FFN**, Short-Time-Fourier Wiener FFN. The value branch of the gated FFN goes through a short-time 2D FFT over 8x8 patches whose grid shifts by half a patch on alternate blocks, so seams never line up across depth (the `overlap` mode is a sqrt-Hann WOLA with perfect reconstruction; both are unit-tested). Each channel, frequency and patch gets a scale-invariant learned Wiener gain G = \|X\|^2 / (\|X\|^2 + lambda_cf E_patch), multiplied by a learned boost exp(beta_cf). The boost lets blur-attenuated bands be re-amplified, while G suppresses rain and noise bands content-adaptively. | FFTformer's DFFN uses static weights on **non-overlapping** 8x8 patches (block artifacts, not content-adaptive). "Pushing the limits of the Wiener filter" uses overlapping-block Wiener denoising with a learned noise level, at pixel level and not inside a transformer FFN. The ablations isolate overlap (`swffn_static`) and adaptivity (`dffn_static`). |
 | Skip connections are concatenated unconditionally, so residual degradation in encoder features is copied into the decoder. | - | **N4 LQC**, Local Quadrature-Coherence skip gate. A fixed complex Gabor bank (4 orientations) measures the local magnitude-squared coherence between encoder and decoder features, smoothed with a fixed non-negative kernel (so coherence lies in [0,1] by Cauchy-Schwarz, unit-tested). That coherence drives a per-channel gate. | This is the v2 idea made correct. v2 used whole-row Hilbert FFTs (size-dependent) and a *learnable* smoother that can turn negative and break the [0,1] bound. |
 | No fidelity signal: the output carries no indication of where it may be wrong. | - | **N5**: a detached Laplace-scale head (gradient-isolated, so PSNR is untouched; unit-tested), split-conformal pixel intervals, sparsification/AUSE, and a **precision-weighted x8 self-ensemble** (weights b^-2, product of experts) reported separately as "SILVANet+". | Uniform x8 TTA (EDSR+) averages blindly. Ours weights each geometric view per pixel by its own predicted confidence. |
 
@@ -55,13 +55,47 @@ output <--+input-- tail <- refine x2 <- [L0 dec x2] <-LQC- [L1 dec x3] <-LQC- [L
                                     \__ detached scale head -> log b (uncertainty)
 
 SILVA block (block i):  x += Mixer_i(LN(x));   x += SW-FFN(LN(x))
-Mixer_i = OSLA (even i, dilation cycling 1,2,3) | FLTA (odd i, footprint 16/16/8 at L1/L2/L3)
+Mixer_i = OSLA (even i, dilation cycling 1,2,3) | FLTA (odd i, footprint 16/16/8 at L1/L2/L3, alternating half-window shift)
+SW-FFN patch grid alternates a half-patch shift block to block
 dims 48-96-192-384, Restormer-style PixelUnshuffle/PixelShuffle resampling, identity at init (zero tail)
 ```
 
 ---
 
-## 3. Running it on Kaggle
+## 3. Speed: why the first T4 run was slow, and what changed
+
+The first Kaggle run (T4 x2) took **3.69 s/iteration** at 128px x 8, which would have meant about
+150 h for 150K iterations. Measured latency was 325 ms (fp32) and 346 ms (AMP) at 256px. Causes and fixes:
+
+| Cause | Fix |
+|---|---|
+| AMP picked **bfloat16**. T4 (Turing, sm_75) has no bf16 hardware; PyTorch reports it as "supported" via slow emulation, which is why AMP was *slower* than fp32. | bf16 only on compute capability >= 8 (A100/H100/L4). **fp16 + GradScaler** (tensor cores) on T4/P100/V100. |
+| Only one GPU used. | **DistributedDataParallel**, auto-spawned with one process per GPU when the script is run as a file (`!python silvanet.py ...`) or via `torchrun`. DataParallel is the fallback when the code is pasted into a notebook cell. The configured batch is global and split across GPUs. |
+| OSLA used `grid_sample` (fp32, with a slow scatter-based backward) on K x C x H x W tensors. | Steerable formulation: a fixed fan of digital lines read by integer slicing in fp16, plus per-pixel steering weights. |
+| SW-FFN and FLTA used 4x-overlapped `unfold`/`fold` (im2col) in fp32 on expanded channels. | Reshape-based patches and windows with an alternating half-offset grid. The overlap versions remain as ablations. |
+| Gradient checkpointing was on, recomputing every block. | Off by default; it switches on automatically after an OOM in single-process runs. |
+| Every training crop converted a full 1280x720 frame to float32. | Decode as uint8, crop, then convert. |
+
+CPU proxy, same machine: training step at 2x128^2 went from 5.9 s to 2.4 s, and inference at
+256^2 from 3.8 s to 1.7 s. The T4 gain should be larger, because CPU timings show neither the bf16
+emulation penalty nor the slow GPU backward of `grid_sample`. **Verify on your GPU with
+`--mode profile`**: it prints GPU s/step, loader s/batch, which of the two is the bottleneck,
+per-module forward time, and the projected hours.
+
+## 4. Running it on Kaggle (T4 x2)
+
+Save the file into the working directory once (a notebook cell starting with
+`%%writefile silvanet.py`, or upload it). Then run it **as a script**, so that DDP can start one
+process per GPU:
+
+```bash
+python silvanet.py --mode profile --task deblur      # 1 min: confirms GPU time per step and projected hours
+python silvanet.py --mode full --task deblur --total_iters 150000
+```
+
+If you prefer explicit control: `torchrun --nproc_per_node=2 silvanet.py --mode full --task deblur`.
+
+Other tasks and modes:
 
 ```bash
 pip install -q opencv-python-headless   # usually preinstalled; pyiqa is optional (LPIPS only)
@@ -74,7 +108,10 @@ python silvanet.py --mode ablate --task deblur --ablation_iters 20000 --ablation
 python silvanet.py --mode report --task deblur      # rebuild tables/figures from saved JSON
 ```
 
-Inside a notebook: `import silvanet; silvanet.main(mode="full", task="deblur", total_iters=150000)`.
+Inside a notebook, `import silvanet; silvanet.main(mode="full", task="deblur")` also uses DDP, because the
+workers can import `silvanet`. Code pasted directly into a cell falls back to DataParallel.
+Optional: `--compile true` fuses the elementwise parts of OSLA and SW-FFN (the first iterations
+are slow while it compiles).
 
 **Multi-session training (12 h limit).** Save the notebook version so `/kaggle/working/runs/...`
 becomes an output dataset, attach it to the next session, and pass
@@ -87,7 +124,7 @@ does this automatically).
 
 ---
 
-## 4. What gets produced (`runs/<run>/`)
+## 5. What gets produced (`runs/<run>/`)
 
 | Output | Content |
 |---|---|
@@ -108,13 +145,13 @@ does this automatically).
 
 ---
 
-## 5. Ablation suite (`ABLATIONS` in `silvanet.py`)
+## 6. Ablation suite (`ABLATIONS` in `silvanet.py`)
 
 Each row is trained with an identical recipe and budget and evaluated at full resolution:
 full model; FLTA-only; OSLA-only; OSLA without steering; OSLA without the head fan;
 **FLTA -> global MDTA (Restormer)**; FLTA without overlap blending; **SW-FFN -> GDFN
 (Restormer)**; SW-FFN without Wiener adaptivity; **SW-FFN -> DFFN-style (FFTformer)**;
-LQC -> add; LQC -> concat; LQC -> v2 Hilbert gate; LayerNorm -> GroupNorm(1,C) (v2); without
+FLTA without window shift; FLTA Hann-overlap windows; SW-FFN WOLA overlap; LQC -> add; LQC -> concat; LQC -> v2 Hilbert gate; LayerNorm -> GroupNorm(1,C) (v2); without
 FFT loss; mixer -> v2 KL-DiNA; and a **Restormer-like** skeleton (MDTA + GDFN + concat). The
 footprint-consistency spread is recorded for every row, which directly tests the train/test
 consistency claim.
