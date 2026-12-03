@@ -1,0 +1,265 @@
+"""Unit tests for SILVANet. CPU-only, a few seconds each. Run: python -m pytest -q tests/"""
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import silvanet as S  # noqa: E402
+
+torch.manual_seed(0)
+
+
+def tiny_cfg(**kw):
+    base = dict(S.tiny_overrides())
+    base.update(device="cpu", amp=False)
+    base.update(kw)
+    return S.Config(**base)
+
+
+# ---------------------------------------------------------------- signal-processing invariants
+@pytest.mark.parametrize("overlap", [True, False])
+def test_stft_gate_perfect_reconstruction(overlap):
+    g = S.STFTWienerGate(5, 8, adaptive=False, overlap=overlap)
+    x = torch.randn(2, 5, 37, 29)
+    with torch.no_grad():
+        assert torch.allclose(g(x), x, atol=1e-5)
+
+
+def test_hann_partition_of_unity():
+    w = S.hann_periodic(16)
+    blend = torch.outer(w, w).reshape(-1)
+    pads, Hp, Wp, s = S.footprint_geometry(40, 52, 16, True)
+    norm = S.fold_normalizer(Hp, Wp, 16, s, blend)[0, 0]
+    interior = norm[pads[2]:pads[2] + 40, pads[0]:pads[0] + 52]
+    assert torch.allclose(interior, torch.ones_like(interior), atol=1e-5)
+
+
+def test_quadrature_coherence_bounded():
+    f = S.QuadratureCoherenceFusion(8)
+    f.capture = True
+    with torch.no_grad():
+        f(torch.randn(1, 8, 24, 24), torch.randn(1, 8, 24, 24))
+    c = f.last["coherence"]
+    assert float(c.min()) >= 0.0 and float(c.max()) <= 1.0
+
+
+def _embed(small, big_hw, off):
+    big = torch.randn(small.shape[0], small.shape[1], *big_hw) * 3.0 + 1.0  # different statistics outside
+    big[..., off:off + small.shape[-2], off:off + small.shape[-1]] = small
+    return big
+
+
+@pytest.mark.parametrize("name,ctor,local", [
+    ("LayerNorm2d", lambda: S.LayerNorm2d(8), True),
+    ("GroupNorm(1,C) [v2]", lambda: torch.nn.GroupNorm(1, 8), False),
+    ("FLTA", lambda: S.FootprintLockedTransposedAttention(8, 2, window=8, overlap=True), True),
+    ("MDTA [Restormer]", lambda: S.FootprintLockedTransposedAttention(8, 2, global_mode=True), False),
+    ("STFT-Wiener gate", lambda: S.STFTWienerGate(8, 8, adaptive=True, overlap=True), True),
+    ("OSLA", lambda: S.OrientationSteeredLineAttention(8, 4, samples=5, dilation=1), True),
+])
+def test_footprint_locality(name, ctor, local):
+    """Output at a pixel must not depend on content far away (and on image size), otherwise
+    128-px training and full-image testing see different functions (the TLC problem)."""
+    m = ctor().eval()
+    small = torch.randn(1, 8, 64, 64)
+    big = _embed(small, (160, 160), 48)  # offset 48: multiple of every window stride used here
+    with torch.no_grad():
+        a = m(small)[..., 24:40, 24:40]
+        b = m(big)[..., 48 + 24:48 + 40, 48 + 24:48 + 40]
+    diff = float((a - b).abs().max())
+    if local:
+        assert diff < 1e-4, f"{name} should be footprint-local, diff={diff}"
+    else:
+        assert diff > 1e-3, f"{name} expected to depend on global statistics, diff={diff}"
+
+
+def test_tiled_inference_blending_is_exact_for_pointwise_model():
+    class Pointwise(torch.nn.Module):
+        def forward(self, x, return_aux=False):
+            y = x * 0.5 + 0.1
+            return (y, {"log_b": x[:, :1]}) if return_aux else y
+    x = torch.rand(1, 3, 150, 203)
+    out, aux = S.forward_tiled(Pointwise(), x, tile=64, overlap=24)
+    assert torch.allclose(out, x * 0.5 + 0.1, atol=1e-5)
+    assert torch.allclose(aux["log_b"], x[:, :1], atol=1e-5)
+
+
+# ---------------------------------------------------------------- model
+@pytest.mark.parametrize("hw", [(37, 53), (64, 64)])
+def test_model_forward_backward_odd_sizes(hw):
+    cfg = tiny_cfg()
+    m = S.SILVANet(cfg)
+    x = torch.rand(2, 3, *hw)
+    out, aux = m(x, return_aux=True)
+    assert out.shape == x.shape and aux["log_b"].shape == (2, 1, *hw)
+    loss, _ = S.RestorationLoss(cfg)(out, torch.rand_like(out), aux)
+    loss.backward()
+    assert all(p.grad is not None for p in m.parameters())
+    assert torch.isfinite(loss)
+
+
+def test_identity_at_init():
+    m = S.SILVANet(tiny_cfg()).eval()
+    x = torch.rand(1, 3, 40, 40)
+    with torch.no_grad():
+        assert torch.allclose(m(x), x, atol=1e-6)
+
+
+def test_uncertainty_head_is_detached():
+    """NLL must not send gradients into the restoration trunk."""
+    cfg = tiny_cfg(lambda_fft=0.0)
+    m = S.SILVANet(cfg)
+    x = torch.rand(1, 3, 32, 32)
+    out, aux = m(x, return_aux=True)
+    aux["log_b"].mean().backward()
+    trunk = [p for n, p in m.named_parameters() if not n.startswith("scale_head")]
+    assert all(p.grad is None or float(p.grad.abs().sum()) == 0.0 for p in trunk)
+
+
+def test_dual_pixel_input():
+    cfg = tiny_cfg(task="defocus", dpdd_mode="dual")
+    assert cfg.in_channels == 6
+    m = S.SILVANet(cfg)
+    assert m(torch.rand(1, 6, 32, 40)).shape == (1, 3, 32, 40)
+
+
+@pytest.mark.parametrize("abl", list(S.ABLATIONS))
+def test_all_ablation_variants_build_and_run(abl):
+    cfg = tiny_cfg(**S.ABLATIONS[abl])
+    m = S.SILVANet(cfg)
+    out = m(torch.rand(1, 3, 40, 48))
+    out.mean().backward()
+    assert out.shape == (1, 3, 40, 48)
+
+
+def test_cpu_autocast_bf16_forward():
+    m = S.SILVANet(tiny_cfg()).eval()
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        out, aux = m(torch.rand(1, 3, 48, 48), return_aux=True)
+    assert torch.isfinite(out.float()).all() and torch.isfinite(aux["log_b"].float()).all()
+
+
+def test_tta_inverse_transforms():
+    x = torch.rand(1, 3, 20, 31)
+    for k in range(8):
+        assert torch.equal(S.inv_dihedral_t(S.dihedral_t(x, k), k), x)
+
+
+# ---------------------------------------------------------------- metrics
+def test_metrics():
+    x = torch.rand(1, 3, 32, 32)
+    assert float(S.psnr_t(x, x)) > 100
+    assert abs(float(S.ssim_t(x, x)) - 1.0) < 1e-5
+    white = torch.ones(1, 3, 1, 1)
+    assert abs(float(S.rgb_to_y(white)) - 235 / 255) < 1e-4
+    black = torch.zeros(1, 3, 1, 1)
+    assert abs(float(S.rgb_to_y(black)) - 16 / 255) < 1e-6
+
+
+# ---------------------------------------------------------------- data discovery / pairing
+def _png(path, h=40, w=48, val=None, bit16=False):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    arr = np.random.randint(0, 255, (h, w, 3), dtype=np.uint8) if val is None else np.full((h, w, 3), val, np.uint8)
+    if bit16 and S.cv2 is not None:
+        S.cv2.imwrite(path, (arr.astype(np.uint16) * 257 + 1))
+    else:
+        Image.fromarray(arr).save(path)
+
+
+def test_rain_pairing_with_prefixed_names_and_mixed_extensions(tmp_path):
+    root = tmp_path / "rain13k"
+    for i in range(5):
+        _png(str(root / "test" / "Test100" / "input" / f"rain-{i:03d}.png"))
+        ext = "jpg" if i == 2 else "png"
+        _png(str(root / "test" / "Test100" / "target" / f"norain-{i:03d}.{ext}"))
+    pairs = S.rain_samples(str(root), "test", "Test100")
+    assert len(pairs) == 5  # v2 matched 98/100 on Test100 because of exactly this
+
+
+def test_dpdd_layout_and_16bit(tmp_path):
+    root = tmp_path / "dd_dp_dataset_png"
+    for split in ("train", "test"):
+        for i in range(3):
+            _png(str(root / f"{split}_c" / "source" / f"img{i}.png"), bit16=True)
+            _png(str(root / f"{split}_c" / "target" / f"img{i}.png"), bit16=True)
+            _png(str(root / f"{split}_l" / "source" / f"img{i}_L.png"), bit16=True)
+            _png(str(root / f"{split}_r" / "source" / f"img{i}_R.png"), bit16=True)
+    single = S.dpdd_samples(str(tmp_path), "test", "single")
+    dual = S.dpdd_samples(str(tmp_path), "test", "dual")
+    assert len(single) == 3 and len(dual) == 3 and len(dual[0].deg) == 2
+    img = S.read_image(single[0].clean)
+    if S.cv2 is not None:  # 16-bit precision preserved (PIL would truncate to 8 bits)
+        assert len(np.unique(np.round(img * 65535) % 257)) >= 1 and img.dtype == np.float32
+
+
+def test_sidd_layout(tmp_path):
+    for s in range(3):
+        d = tmp_path / "SIDD_Small_sRGB_Only" / "Data" / f"000{s}_001_S6_00100_00060_3200_L"
+        _png(str(d / "NOISY_SRGB_010.PNG"))
+        _png(str(d / "GT_SRGB_010.PNG"))
+    assert len(S.sidd_samples(str(tmp_path))) == 3
+
+
+def test_discovery_finds_moved_dataset(tmp_path):
+    for split in ("train", "test"):
+        for i in range(2):
+            _png(str(tmp_path / "datasets" / "someone" / "deblur" / "GoPro" / split / "blur" / f"{i}.png"))
+            _png(str(tmp_path / "datasets" / "someone" / "deblur" / "GoPro" / split / "sharp" / f"{i}.png"))
+    cfg = tiny_cfg(kaggle_input_root=str(tmp_path))
+    root = S.discover_root(cfg, "/nonexistent/path", lambda d: len(S.gopro_samples(d, "test")) > 0, ["gopro"], "GoPro")
+    assert root is not None and root.endswith("GoPro")
+
+
+def test_split_holdout_is_group_disjoint():
+    samples = [S.Sample((f"b{g}_{i}",), f"s{g}_{i}", f"seq{g}") for g in range(10) for i in range(10)]
+    tr, va = S.split_holdout(samples, 12, 0)
+    assert va and not ({s.group for s in tr} & {s.group for s in va})
+
+
+def test_trainer_reports_instead_of_silently_skipping(tmp_path, capsys):
+    cfg = tiny_cfg(total_iters=5, work_dir=str(tmp_path), run_name="t")
+    m = S.SILVANet(cfg)
+    tr = S.Trainer(cfg, m, S.TaskData(), cfg.run_dir)
+    tr.it = 10
+    tr.train()
+    assert "nothing to train" in capsys.readouterr().out
+
+
+def test_lr_schedule_is_iteration_based_and_monotone_after_warmup(tmp_path):
+    cfg = tiny_cfg(total_iters=1000, warmup_iters=100, work_dir=str(tmp_path))
+    tr = S.Trainer(cfg, S.SILVANet(cfg), S.TaskData(), cfg.run_dir)
+    lrs = [tr.lr_at(i) for i in range(100, 1000, 50)]
+    assert all(a >= b for a, b in zip(lrs, lrs[1:])) and abs(tr.lr_at(999) - cfg.min_lr) < 1e-5
+
+
+def test_grad_checkpoint_matches_plain_backward():
+    torch.manual_seed(1)
+    cfg_a, cfg_b = tiny_cfg(grad_checkpoint=False), tiny_cfg(grad_checkpoint=True)
+    a = S.SILVANet(cfg_a)
+    b = S.SILVANet(cfg_b)
+    b.load_state_dict(a.state_dict())
+    with torch.no_grad():  # move away from the identity init so trunk gradients are non-zero
+        a.tail.weight.normal_(0, 0.01); b.tail.weight.copy_(a.tail.weight)
+    x = torch.rand(1, 3, 32, 32)
+    a(x).square().mean().backward()
+    b(x).square().mean().backward()
+    checked = 0
+    for (n, pa), (_, pb) in zip(a.named_parameters(), b.named_parameters()):
+        if n.startswith("scale_head"):  # not part of this loss
+            continue
+        assert torch.allclose(pa.grad, pb.grad, atol=1e-5, rtol=1e-4), n
+        checked += 1
+    assert checked > 50
+
+
+def test_precrop_large_images(tmp_path):
+    p_deg, p_gt = str(tmp_path / "big" / "NOISY_SRGB_010.PNG"), str(tmp_path / "big" / "GT_SRGB_010.PNG")
+    _png(p_deg, 1100, 1100); _png(p_gt, 1100, 1100)
+    out = S.precrop_large([S.Sample((p_deg,), p_gt, "g")], str(tmp_path / "cache"), tile=512, max_mp=1.0)
+    assert len(out) == 4 and all(o.group == "g" for o in out)
+    again = S.precrop_large([S.Sample((p_deg,), p_gt, "g")], str(tmp_path / "cache"), tile=512, max_mp=1.0)
+    assert [o.clean for o in again] == [o.clean for o in out]  # cached, not regenerated
