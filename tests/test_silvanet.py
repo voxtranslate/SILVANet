@@ -301,3 +301,15 @@ def test_ddp_two_process_training_on_cpu(tmp_path):
     assert R and "GoPro" in R["tests"] and os.path.exists(os.path.join(cfg.run_dir, "best_ema.pth"))
     ck = torch.load(os.path.join(cfg.run_dir, "latest.pth"), map_location="cpu", weights_only=False)
     assert ck["iter"] == 6
+
+
+@pytest.mark.parametrize("mode,shift", [("shift", True), ("shift", False), ("fixed", False), ("overlap", False)])
+def test_flta_window_partition_round_trip(mode, shift):
+    """With attention replaced by the identity, FLTA must return proj(v) exactly: proves the
+    window partition / un-partition (and shift padding) never scrambles pixels."""
+    m = S.FootprintLockedTransposedAttention(8, 2, window=8, mode=mode, shift=shift).eval()
+    m._attend = lambda q, k, v, t: (v, torch.zeros(1))
+    x = torch.randn(1, 8, 37, 29)
+    with torch.no_grad():
+        v = m.qkv_dw(m.qkv(x)).chunk(3, 1)[2]
+        assert torch.allclose(m(x), m.proj(v), atol=1e-5)
