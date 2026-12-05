@@ -180,7 +180,7 @@ def test_rain_pairing_with_prefixed_names_and_mixed_extensions(tmp_path):
         ext = "jpg" if i == 2 else "png"
         _png(str(root / "test" / "Test100" / "target" / f"norain-{i:03d}.{ext}"))
     pairs = S.rain_samples(str(root), "test", "Test100")
-    assert len(pairs) == 5  # v2 matched 98/100 on Test100 because of exactly this
+    assert len(pairs) == 5  # prefixed names and mixed extensions are still paired
 
 
 def test_dpdd_layout_and_16bit(tmp_path):
@@ -313,3 +313,145 @@ def test_flta_window_partition_round_trip(mode, shift):
     with torch.no_grad():
         v = m.qkv_dw(m.qkv(x)).chunk(3, 1)[2]
         assert torch.allclose(m(x), m.proj(v), atol=1e-5)
+
+
+
+# ---------------------------------------------------------------- layouts of the verified download sources
+def _pairs(d_in, d_gt, names):
+    for n in names:
+        _png(os.path.join(d_in, n), 24, 24)
+        _png(os.path.join(d_gt, n), 24, 24)
+
+
+def test_restormer_zip_layouts_are_parsed(tmp_path):
+    """Folder layouts read from the central directories of the mirrored Restormer zips."""
+    g = tmp_path / "gopro" / "src0"
+    _pairs(g / "train" / "input", g / "train" / "target", ["a.png", "b.png", "c.png"])
+    _pairs(g / "test" / "GoPro" / "input", g / "test" / "GoPro" / "target", ["t1.png", "t2.png"])
+    assert len(S.gopro_samples(str(g), "train")) == 3 and len(S.gopro_samples(str(g), "test")) == 2
+    h = tmp_path / "hide" / "src0"
+    _pairs(h / "test" / "HIDE" / "input", h / "test" / "HIDE" / "target", ["1.png", "2.png"])
+    assert len(S.hide_samples(str(h))) == 2
+    r = tmp_path / "rain13k" / "src0"
+    _pairs(r / "train" / "Rain13K" / "input", r / "train" / "Rain13K" / "target", ["1.png", "2.png", "3.png"])
+    for sub in S.RAIN_TEST_SETS:
+        _pairs(r / "test" / sub / "input", r / "test" / sub / "target", ["1.png"])
+    assert len(S.rain_samples(str(r), "train")) == 3
+    assert all(len(S.rain_samples(str(r), "test", sub)) == 1 for sub in S.RAIN_TEST_SETS)
+    d = tmp_path / "dpdd" / "src0"
+    for split in ("train", "test"):
+        for v in ("inputC", "inputL", "inputR", "target"):
+            for n in ("1P0A0917.png", "1P0A0918.png"):
+                _png(str(d / split / v / n), 24, 24)
+    assert len(S.dpdd_samples(str(d), "test", "single")) == 2
+    dual = S.dpdd_samples(str(d), "train", "dual")
+    assert len(dual) == 2 and len(dual[0].deg) == 2 and "inputL" in dual[0].deg[0] and "inputR" in dual[0].deg[1]
+    sd = tmp_path / "sidd" / "src0"
+    for sc in ("0001_001_S6_00100_00060_3200_L", "0002_001_S6_00100_00020_3200_N"):
+        for k in ("010", "011"):
+            _png(str(sd / "train" / sc / f"{sc[:4]}_NOISY_SRGB_{k}.PNG"), 24, 24)
+            _png(str(sd / "train" / sc / f"{sc[:4]}_GT_SRGB_{k}.PNG"), 24, 24)
+    _pairs(sd / "val" / "SIDD" / "input_crops", sd / "val" / "SIDD" / "target_crops",
+           [f"ValidationBlocksSrgb_{i}.png" for i in range(3)])
+    assert len(S.sidd_samples(str(sd))) == 4 and len(S.sidd_val_png(str(sd))) == 3
+    cfg = tiny_cfg(task="denoise")
+    assert S._probe("sidd", str(sd), True, cfg) and S._probe("gopro", str(g), True, cfg)
+
+
+def test_official_gopro_large_layout_uses_blur_not_blur_gamma(tmp_path):
+    seq = tmp_path / "GOPRO_Large" / "train" / "GOPR0372_07_00"
+    for sub in ("blur", "blur_gamma", "sharp"):
+        for n in ("000047.png", "000048.png"):
+            _png(str(seq / sub / n), 24, 24)
+    out = S.gopro_samples(str(tmp_path), "train")
+    assert len(out) == 2 and all(os.sep + "blur" + os.sep in o.deg[0] for o in out) and out[0].group == "GOPR0372_07_00"
+
+
+def _zip_tree(zpath, root_dir):
+    import zipfile as zf
+    with zf.ZipFile(zpath, "w") as z:
+        for dp, _, files in os.walk(root_dir):
+            for f in files:
+                full = os.path.join(dp, f)
+                z.write(full, os.path.relpath(full, root_dir))
+
+
+def test_downloader_fallback_markers_and_train_only(tmp_path, monkeypatch):
+    """Offline test of the download orchestration: the first source fails, the second is used, archives
+    are extracted, eval-only runs skip train archives, and finished items are never fetched twice."""
+    src = tmp_path / "remote"
+    _pairs(src / "hide_zip" / "test" / "HIDE" / "input", src / "hide_zip" / "test" / "HIDE" / "target", ["1.png", "2.png"])
+    _zip_tree(str(tmp_path / "test2.zip"), str(src / "hide_zip"))
+    calls = []
+
+    def fake_download(item, dest_dir, token):
+        calls.append(item.path)
+        if item.repo == "broken/repo":
+            raise RuntimeError("simulated 404")
+        out = os.path.join(dest_dir, "_downloads")
+        os.makedirs(out, exist_ok=True)
+        dst = os.path.join(out, os.path.basename(item.path))
+        import shutil as sh
+        sh.copy(str(tmp_path / os.path.basename(item.path)), dst)
+        return dst
+
+    monkeypatch.setattr(S, "_download_file", fake_download)
+    monkeypatch.setattr(S, "_remote_size", lambda item, token: 1000)
+    monkeypatch.setattr(S, "download_plan", lambda key, cfg: [
+        [S.DLItem("broken/repo", "x/train.zip", train_only=True), S.DLItem("broken/repo", "x/test2.zip")],
+        [S.DLItem("ok/repo", "big/train.zip", train_only=True), S.DLItem("ok/repo", "Motion/test2.zip")]])
+    cfg = tiny_cfg(task="deblur", data_root=str(tmp_path / "data"), kaggle_input_root=str(tmp_path / "none"),
+                   path_hide=str(tmp_path / "none"))
+    root = S.fetch_dataset(cfg, "hide", need_train=False)
+    assert root and root.endswith("src1") and len(S.hide_samples(root)) == 2
+    assert "x/train.zip" not in calls and "big/train.zip" not in calls     # train-only items skipped
+    assert not os.path.exists(os.path.join(root, "_downloads", "test2.zip"))  # archive removed after extraction
+    n = len(calls)
+    assert S.fetch_dataset(cfg, "hide", need_train=False) == root and len(calls) == n   # marker: no re-download
+    S._DIR_INDEX.clear()
+    assert S.locate(cfg, "hide", False) is not None                          # later runs find the download
+
+
+def test_prepare_datasets_skips_what_is_already_available(tmp_path, monkeypatch):
+    root = S.make_synthetic_datasets(str(tmp_path / "inputs"), n_seq=2, per_seq=3, n_test=2, size=48)
+    monkeypatch.setattr(S, "fetch_dataset", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not download")))
+    cfg = tiny_cfg(task="deblur", kaggle_input_root=root, path_gopro="/none", path_hide="/none",
+                   data_root=str(tmp_path / "data"))
+    S._DIR_INDEX.clear()
+    status = S.prepare_datasets(cfg, need_train=True)
+    assert status["gopro"] and status["hide"]
+
+
+def test_safe_extract_blocks_path_traversal(tmp_path):
+    import zipfile as zf
+    z = tmp_path / "evil.zip"
+    with zf.ZipFile(z, "w") as f:
+        f.writestr("../escape.txt", "x")
+        f.writestr("ok/inside.txt", "y")
+    out = tmp_path / "out"
+    out.mkdir()
+    S._safe_extract(str(z), str(out))
+    assert (out / "ok" / "inside.txt").exists() and not (tmp_path / "escape.txt").exists()
+
+
+def test_hide_is_never_confused_with_gopro(tmp_path):
+    """Regression: a download root holding GoPro's test/GoPro/{input,target} must not satisfy HIDE."""
+    g = tmp_path / "data" / "gopro" / "src0"
+    _pairs(g / "test" / "GoPro" / "input", g / "test" / "GoPro" / "target", ["1.png"])
+    assert S.hide_samples(str(tmp_path / "data")) == []
+    cfg = tiny_cfg(task="deblur", data_root=str(tmp_path / "data"), kaggle_input_root=str(tmp_path / "none"),
+                   path_hide=str(tmp_path / "none"))
+    S._DIR_INDEX.clear()
+    assert S.locate(cfg, "hide", False) is None
+
+
+def test_bad_configured_path_never_triggers_filesystem_scan(tmp_path, monkeypatch):
+    """Regression: a configured path like '/none' must not make discovery walk '/'."""
+    seen = []
+    real = S.dir_index
+    monkeypatch.setattr(S, "dir_index", lambda root, depth=8: (seen.append(os.path.abspath(root)), real(root, depth))[1])
+    cfg = tiny_cfg(task="deblur", data_root=str(tmp_path / "data"), kaggle_input_root=str(tmp_path / "none"),
+                   path_gopro="/none")
+    S._DIR_INDEX.clear()
+    S.locate(cfg, "gopro", False)
+    assert os.sep not in seen and "/" not in seen

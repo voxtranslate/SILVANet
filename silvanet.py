@@ -23,9 +23,10 @@ Why v3 exists (diagnosis of the SINA-Net v2 Kaggle log, see docs/ANALYSIS.md):
      coherence gate take FFTs along whole rows. Both depend on image size, so 128px
      training and full-image testing see different statistics. TLC (Chu et al., ECCV'22)
      reports that the same issue costs Restormer 0.65 dB on GoPro.
-  6. DPDD/SIDD were never found: the generic scanner requires the literal folder 'train'
-     ('train_c' in DPDD and no split folder in SIDD), and 16-bit DPDD PNGs were truncated
-     by PIL.
+  6. DPDD/SIDD were never found: they were not attached to the notebook, the generic scanner
+     requires the literal folder 'train' ('train_c' in DPDD, no split folder in SIDD), and 16-bit
+     DPDD PNGs were truncated by PIL. v3 downloads every missing dataset automatically from
+     verified Hugging Face mirrors (Restormer's Google Drive files now return 404).
   7. Speed: 448 ms per 256x256 image came from fp32-forced FFT/einsum paths, 49x
      materialised unfold neighbourhoods, and a 10*C-channel 1x1 conv on raw PSD values.
      FLOPs were reported at 256x256 next to baselines quoted at 128x128.
@@ -70,6 +71,7 @@ switched off for ablation:
 
 Usage (Kaggle cell or CLI):
     python silvanet.py --mode smoke                      # CPU end-to-end self-test on synthetic data
+    python silvanet.py --mode download --task denoise    # fetch any missing dataset (Kaggle: Internet on)
     python silvanet.py --mode full --task deblur         # train GoPro -> eval GoPro/HIDE -> explain -> report
     python silvanet.py --mode full --task derain         # Rain13K -> Rain100H/L, Test100/1200/2800 (Y channel)
     python silvanet.py --mode eval --task deblur         # evaluate best EMA checkpoint only
@@ -94,8 +96,10 @@ import random
 import re
 import shutil
 import sys
+import tarfile
 import time
 import warnings
+import zipfile
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -135,7 +139,7 @@ except Exception:  # pragma: no cover
 @dataclass
 class Config:
     # ---------------- run ----------------
-    mode: str = "full"            # full | train | eval | explain | ablate | report | benchmark | profile | smoke
+    mode: str = "full"            # full | train | eval | explain | ablate | report | benchmark | profile | download | smoke
     task: str = "deblur"          # deblur | derain | denoise | defocus | all_in_one
     run_name: str = ""            # default: f"silvanet_{task}"
     work_dir: str = "/kaggle/working/runs" if os.path.isdir("/kaggle/working") else "./runs"
@@ -153,6 +157,10 @@ class Config:
     path_rain13k: str = "/kaggle/input/datasets/quangtrnminh/rain13kdataset"
     path_sidd: str = "/kaggle/input/sidd-small-srgb-only"
     dpdd_mode: str = "single"     # single (center view, 3ch) | dual (L+R views, 6ch)
+    download: str = "auto"        # auto (download only what is missing) | always | never
+    data_root: str = ""           # download location; default: /kaggle/tmp/silvanet_data (scratch disk) or ./data
+    sidd_pairs: str = "both"      # both (_010 + _011, Restormer protocol, ~13 GB) | 010 (~6.6 GB)
+    keep_archives: bool = False   # keep downloaded zips after extraction
     num_workers: int = 4
     val_images: int = 24          # whole images held out of TRAIN (group/sequence-aware)
     val_crop: int = 256
@@ -451,7 +459,7 @@ def protocol_for(name: str) -> Dict[str, Any]:
 
 
 # ==============================================================================
-# 3. DATASET DISCOVERY + PAIRING (fixes: DPDD/SIDD never found, Test100 98/100 matched)
+# 3. DATASET DISCOVERY + PAIRING (layout-aware loaders for every supported source)
 # ==============================================================================
 @dataclass
 class Sample:
@@ -552,18 +560,26 @@ def pair_images(deg_dir: str, clean_dir: str, tag: str = "") -> List[Sample]:
 
 
 # ---------------- per-dataset layouts ----------------
+DEG_NAMES = ["blur", "input", "degraded", "lq"]
+CLEAN_NAMES = ["sharp", "target", "gt", "clean", "groundtruth"]
+
+
 def gopro_samples(root: str, split: str) -> List[Sample]:
+    """Layouts handled: Kaggle DBlur (<split>/{blur,sharp}); Restormer zips (train/{input,target},
+    test/GoPro/{input,target}); official GOPRO_Large (<split>/<sequence>/{blur,sharp})."""
     if not os.path.isdir(root):
         return []
-    split_dirs = [d for d, _ in dir_index(root, 4) if os.path.basename(d).lower() == split.lower()]
+    split_dirs = [d for d, _ in dir_index(root, 5) if os.path.basename(d).lower() == split.lower()]
     for sd in sorted(split_dirs, key=len):
-        b, s = child(sd, ["blur", "input", "degraded"]), child(sd, ["sharp", "target", "gt", "clean"])
-        if b and s:
-            out = pair_images(b, s, f"GoPro/{split}")
-            if out:
-                return out
+        named = child(sd, ["GoPro", "gopro", "GOPRO"])        # Restormer test zip: test/GoPro/...
+        for base in ([named] if named else []) + [sd]:
+            b, s = child(base, DEG_NAMES), child(base, CLEAN_NAMES)
+            if b and s:
+                out = pair_images(b, s, f"GoPro/{split}")
+                if out:
+                    return out
         out = []
-        for seq in sorted(os.listdir(sd)):
+        for seq in sorted(os.listdir(sd)):                      # GOPRO_Large: one folder per sequence
             sp = os.path.join(sd, seq)
             b, s = child(sp, ["blur"]), child(sp, ["sharp"])
             if b and s:
@@ -576,22 +592,23 @@ def gopro_samples(root: str, split: str) -> List[Sample]:
 
 
 def hide_samples(root: str) -> List[Sample]:
+    """Layouts: Kaggle DBlur (HIDE/{blur,sharp}); Restormer zip (test/HIDE/{input,target});
+    original release (HIDE_dataset/{test,GT})."""
     if not os.path.isdir(root):
         return []
-    cands = []
-    for d, kids in dir_index(root, 5):
-        low = d.lower()
-        if "train" in os.path.basename(low):
-            continue
-        if ("blur" in kids and "sharp" in kids) or ("test" in kids and "gt" in kids):
-            cands.append(d)
+    names = [("blur", "sharp"), ("input", "target"), ("test", "gt")]
+    # only folders under a path that names HIDE: a generic input/target folder (e.g. GoPro's) must
+    # never be mistaken for HIDE
+    root_named = "hide" in os.path.basename(os.path.abspath(root)).lower()
+    cands = [d for d, kids in dir_index(root, 6)
+             if (root_named or "hide" in os.path.relpath(d, root).lower()) and "train" not in os.path.basename(d).lower()
+             and any(a in kids and b in kids for a, b in names)]
     for d in sorted(cands, key=lambda p: (0 if "test" in p.lower() else 1, len(p))):
-        b, s = child(d, ["blur"]), child(d, ["sharp"])
-        if not (b and s):
-            b, s = child(d, ["test"]), child(d, ["gt"])
-        out = pair_images(b, s, "HIDE") if b and s else []
-        if out:
-            return out
+        for a, b in names:
+            da, db = child(d, [a]), child(d, [b])
+            out = pair_images(da, db, "HIDE") if da and db else []
+            if out:
+                return out
     return []
 
 
@@ -599,6 +616,9 @@ RAIN_TEST_SETS = ("Rain100H", "Rain100L", "Test100", "Test1200", "Test2800")
 
 
 def rain_samples(root: str, split: str, subset: Optional[str] = None) -> List[Sample]:
+    """Layouts: Restormer zips (train/Rain13K/{input,target}, test/<set>/{input,target}), Kaggle
+    rain13kdataset, Hugging Face dronefreak/Rain13K (train/{input,target}). Note: the official
+    Test100 split has 98 pairs."""
     if not os.path.isdir(root):
         return []
     pairs_names = [("input", "target"), ("rain", "norain"), ("rainy", "gt"), ("data", "gt")]
@@ -606,7 +626,7 @@ def rain_samples(root: str, split: str, subset: Optional[str] = None) -> List[Sa
     if split == "train":
         cands = [d for d, kids in idx if any(a in kids and b in kids for a, b in pairs_names)
                  and "train" in d.lower().split(os.sep)[-4:] and not any(t.lower() in d.lower() for t in RAIN_TEST_SETS)]
-        cands.sort(key=lambda p: (0 if "rain13k" in p.lower() else 1, len(p)))
+        cands.sort(key=lambda p: (0 if "rain13k" in os.path.basename(p).lower() else 1, len(p)))
     else:
         sub = (subset or "test").lower()
         cands = [d for d, kids in idx if any(a in kids and b in kids for a, b in pairs_names)
@@ -622,11 +642,33 @@ def rain_samples(root: str, split: str, subset: Optional[str] = None) -> List[Sa
     return []
 
 
+def _dual_views(base: List[Sample], l_dir: str, r_dir: str) -> List[Sample]:
+    ls, rs = list_images(l_dir), list_images(r_dir)
+    strip = lambda p: re.sub(r"[_-]?[lr]$", "", os.path.splitext(os.path.basename(p))[0].lower())
+    lmap, rmap = {strip(p): p for p in ls}, {strip(p): p for p in rs}
+    out = [Sample((lmap[strip(s.clean)], rmap[strip(s.clean)]), s.clean, s.group)
+           for s in base if strip(s.clean) in lmap and strip(s.clean) in rmap]
+    if len(out) < len(base) and len(ls) == len(rs) == len(base):
+        out = [Sample((l, r), s.clean, s.group) for l, r, s in zip(ls, rs, base)]
+    return out
+
+
 def dpdd_samples(root: str, split: str, mode: str = "single") -> List[Sample]:
-    """DPDD (dd_dp_dataset_png): {train,val,test}_{c,l,r}/{source,target}. 16-bit PNG."""
+    """DPDD, 16-bit PNG. Layouts: original dd_dp_dataset_png ({split}_{c,l,r}/{source,target}) and
+    Restormer zips ({split}/{inputC,inputL,inputR,target})."""
     if not os.path.isdir(root):
         return []
     for d, kids in sorted(dir_index(root, 6), key=lambda t: len(t[0])):
+        # Restormer layout
+        if os.path.basename(d).lower() == split and "inputc" in kids and "target" in kids:
+            base = pair_images(os.path.join(d, kids["inputc"]), os.path.join(d, kids["target"]), f"DPDD/{split}")
+            if mode == "single" or not base:
+                return base
+            if "inputl" in kids and "inputr" in kids:
+                return _dual_views(base, os.path.join(d, kids["inputl"]), os.path.join(d, kids["inputr"]))
+            print("  [DPDD] dual-pixel views not found; falling back to single (center) view")
+            return base
+        # original release layout
         if f"{split}_c" not in kids:
             continue
         c_dir = os.path.join(d, kids[f"{split}_c"])
@@ -636,27 +678,17 @@ def dpdd_samples(root: str, split: str, mode: str = "single") -> List[Sample]:
         base = pair_images(src, tgt, f"DPDD/{split}")
         if mode == "single" or not base:
             return base
-        l_dir = child(os.path.join(d, kids.get(f"{split}_l", "")), ["source"]) if f"{split}_l" in kids else None
-        r_dir = child(os.path.join(d, kids.get(f"{split}_r", "")), ["source"]) if f"{split}_r" in kids else None
+        l_dir = child(os.path.join(d, kids[f"{split}_l"]), ["source"]) if f"{split}_l" in kids else None
+        r_dir = child(os.path.join(d, kids[f"{split}_r"]), ["source"]) if f"{split}_r" in kids else None
         if not (l_dir and r_dir):
             print("  [DPDD] dual-pixel views not found; falling back to single (center) view")
             return base
-        ls, rs = list_images(l_dir), list_images(r_dir)
-        strip = lambda p: re.sub(r"[_-]?[lr]$", "", os.path.splitext(os.path.basename(p))[0].lower())
-        lmap, rmap = {strip(p): p for p in ls}, {strip(p): p for p in rs}
-        out = []
-        for s in base:
-            k = strip(s.clean)
-            if k in lmap and k in rmap:
-                out.append(Sample((lmap[k], rmap[k]), s.clean, s.group))
-        if len(out) < len(base) and len(ls) == len(rs) == len(base):
-            out = [Sample((l, r), s.clean, s.group) for l, r, s in zip(ls, rs, base)]
-        return out
+        return _dual_views(base, l_dir, r_dir)
     return []
 
 
 def sidd_samples(root: str) -> List[Sample]:
-    """SIDD Small/Medium sRGB: <scene>/NOISY_SRGB_xxx.PNG + GT_SRGB_xxx.PNG (no split folders)."""
+    """SIDD Small/Medium sRGB: <scene>/*NOISY_SRGB_xxx.PNG + *GT_SRGB_xxx.PNG (no split folders)."""
     if not os.path.isdir(root):
         return []
     out = []
@@ -672,29 +704,334 @@ def sidd_samples(root: str) -> List[Sample]:
 
 
 def sidd_val_mats(root: str) -> Optional[Tuple[str, str]]:
+    if not os.path.isdir(root):
+        return None
     noisy = glob.glob(os.path.join(root, "**", "ValidationNoisyBlocksSrgb.mat"), recursive=True)
     gt = glob.glob(os.path.join(root, "**", "ValidationGtBlocksSrgb.mat"), recursive=True)
     return (noisy[0], gt[0]) if noisy and gt else None
 
 
+def sidd_val_png(root: str) -> List[Sample]:
+    """The same 1280 official SIDD validation blocks, as PNG crops (Restormer val zip:
+    val/SIDD/{input_crops,target_crops})."""
+    if not os.path.isdir(root):
+        return []
+    for d, kids in dir_index(root, 6):
+        if "input_crops" in kids and "target_crops" in kids:
+            out = pair_images(os.path.join(d, kids["input_crops"]), os.path.join(d, kids["target_crops"]), "SIDD/val")
+            if out:
+                return out
+    return []
+
+
 def discover_root(cfg: Config, hint: str, probe, keywords: Sequence[str], label: str) -> Optional[str]:
-    """Use the configured path if it holds data, else search kaggle_input_root (Kaggle moved
-    datasets under /kaggle/input/datasets/<owner>/<slug>, which broke the hard-coded paths)."""
-    if hint and os.path.isdir(hint) and probe(hint):
-        return hint
+    """Search, in order: the configured path (and folders inside it), kaggle_input_root (Kaggle moved
+    datasets under /kaggle/input/datasets/<owner>/<slug>), and the download directory. Never the
+    configured path's parent: for a bad path like '/none' that would scan the whole filesystem."""
     roots = []
-    for r in (cfg.kaggle_input_root, os.path.dirname(hint.rstrip(os.sep)) if hint else ""):
-        if r and os.path.isdir(r) and r not in roots:
+    for r in (hint, cfg.kaggle_input_root, resolve_data_root(cfg, create=False)):
+        r = os.path.abspath(r) if r else ""
+        if r and r != os.sep and os.path.isdir(r) and r not in roots:
             roots.append(r)
-    tried = 0
     for r in roots:
-        cands = [d for d, _ in dir_index(r, 6) if any(k in os.path.basename(d).lower() for k in keywords)]
+        if r == roots[0] and hint and os.path.abspath(hint) == r and probe(r):   # only the configured path is
+            return r                                                              # probed as a whole
+        cands = [d for d, _ in dir_index(r, 6) if d != r and any(k in os.path.basename(d).lower() for k in keywords)]
         for d in sorted(cands, key=len)[:12]:
-            tried += 1
             if probe(d):
-                print(f"  [{label}] configured path missing/empty -> auto-discovered at {d}")
+                print(f"  [{label}] found at {d}")
                 return d
     return None
+
+
+# Per-dataset probes: what must exist for a dataset root to be usable.
+def _probe(key: str, root: str, need_train: bool, cfg: Config) -> bool:
+    if key == "gopro":
+        return bool(gopro_samples(root, "test")) and (not need_train or bool(gopro_samples(root, "train")))
+    if key == "hide":
+        return bool(hide_samples(root))
+    if key == "rain13k":  # all five benchmark sets must be present
+        return all(rain_samples(root, "test", t) for t in RAIN_TEST_SETS) and (not need_train or bool(rain_samples(root, "train")))
+    if key == "sidd":
+        has_test = sidd_val_mats(root) is not None or bool(sidd_val_png(root))
+        return has_test and (not need_train or bool(sidd_samples(root)))
+    if key == "dpdd":
+        mode = cfg.dpdd_mode if cfg.task == "defocus" else "single"
+        return bool(dpdd_samples(root, "test", mode)) and (not need_train or bool(dpdd_samples(root, "train", mode)))
+    raise ValueError(key)
+
+
+DATASET_HINT = {"gopro": "path_gopro", "hide": "path_hide", "rain13k": "path_rain13k", "sidd": "path_sidd", "dpdd": "path_dpdd"}
+DATASET_KEYWORDS = {"gopro": ["gopro"], "hide": ["hide"], "rain13k": ["rain"], "sidd": ["sidd"],
+                    "dpdd": ["dpdd", "dd_dp", "defocus", "dual"]}
+TASK_DATASETS = {"deblur": ["gopro", "hide"], "derain": ["rain13k"], "denoise": ["sidd"], "defocus": ["dpdd"],
+                 "all_in_one": ["gopro", "hide", "rain13k", "sidd", "dpdd"]}
+
+
+def locate(cfg: Config, key: str, need_train: bool) -> Optional[str]:
+    return discover_root(cfg, getattr(cfg, DATASET_HINT[key]), lambda d: _probe(key, d, need_train, cfg),
+                         DATASET_KEYWORDS[key], key)
+
+
+# ==============================================================================
+# 3b. AUTOMATIC DATASET DOWNLOAD
+# ==============================================================================
+# All sources were checked on 2026-12-05: repo exists, public (not gated), and archive layout read
+# from each zip's central directory. Restormer's original Google Drive files now return 404, so the
+# primary source is a Hugging Face mirror of exactly those zips; alternatives follow in order.
+RESTORMER_MIRROR = "laoduanaaa/Image_Restoration_Datasets"
+
+
+@dataclass
+class DLItem:
+    repo: str                              # Hugging Face dataset repo
+    path: str = ""                         # one file (zip archives are extracted)
+    patterns: Tuple[str, ...] = ()         # or glob patterns for a per-file download
+    train_only: bool = False               # skipped for eval-only runs
+
+
+def download_plan(key: str, cfg: Config) -> List[List[DLItem]]:
+    """Alternatives (tried in order) -> items (all required). Sizes are approximate."""
+    R = RESTORMER_MIRROR
+    if key == "gopro":
+        return [[DLItem(R, "Deblurring/Motion_Deblurring/train.zip", train_only=True),     # 4.1 GB, 2103 pairs
+                 DLItem(R, "Deblurring/Motion_Deblurring/test1.zip")],                     # 2.4 GB, 1111 pairs
+                [DLItem("snah/GOPRO_Large", "GOPRO_Large.zip")]]                           # 9.5 GB, official
+    if key == "hide":
+        return [[DLItem(R, "Deblurring/Motion_Deblurring/test2.zip")]]                     # 4.2 GB, 2025 pairs
+    if key == "rain13k":
+        return [[DLItem(R, "Deraining/train.zip", train_only=True),                        # 1.2 GB, 13711 pairs
+                 DLItem(R, "Deraining/test.zip")],                                         # 1.4 GB, 5 test sets
+                [DLItem("dronefreak/Rain13K", patterns=("train/input/*", "train/target/*"), train_only=True),
+                 DLItem("dronefreak/Rain13K", patterns=("test/*/input/*", "test/*/target/*"))]]
+    if key == "sidd":
+        pats = ("raw/train/*/*_SRGB_010.PNG",) + (("raw/train/*/*_SRGB_011.PNG",) if cfg.sidd_pairs == "both" else ())
+        return [[DLItem("cdtrejo/sidd-medium-lmdb", patterns=pats, train_only=True),        # SIDD-Medium sRGB PNGs
+                 DLItem(R, "Denoising/Real/val.zip"),                                      # 0.3 GB, 1280 val blocks
+                 DLItem(R, "Denoising/Real/test1.zip")],                                   # 0.5 GB, official .mat
+                [DLItem(R, "Denoising/Real/train.zip", train_only=True),                   # 13.2 GB
+                 DLItem(R, "Denoising/Real/val.zip")]]
+    if key == "dpdd":
+        views = ("c", "l", "r") if (cfg.task == "defocus" and cfg.dpdd_mode == "dual") else ("c",)
+        return [[DLItem(R, "Deblurring/Defocus_Deblurring/train.zip", train_only=True),    # 11.8 GB (C, L, R)
+                 DLItem(R, "Deblurring/Defocus_Deblurring/test.zip")],                     # 2.6 GB
+                [DLItem("JacobLinCool/DPDD", patterns=tuple(f"dd_dp_dataset_png/train_{v}/*" for v in views), train_only=True),
+                 DLItem("JacobLinCool/DPDD", patterns=tuple(f"dd_dp_dataset_png/test_{v}/*" for v in views))]]
+    raise ValueError(key)
+
+
+def resolve_data_root(cfg: Config, create: bool = True) -> str:
+    """Download location. On Kaggle, prefer the large scratch disk over /kaggle/working, which
+    only persists 20 GB of output."""
+    if cfg.data_root:
+        if create:
+            ensure_dir(cfg.data_root)
+        return cfg.data_root
+    cands = ["/kaggle/tmp/silvanet_data", "/tmp/silvanet_data"] if os.path.isdir("/kaggle") else [os.path.abspath("./data")]
+    if not create:
+        existing = [c for c in cands if os.path.isdir(c)]
+        return existing[0] if existing else cands[0]
+    best, best_free = cands[-1], -1
+    for c in cands:
+        try:
+            os.makedirs(c, exist_ok=True)
+            free = shutil.disk_usage(c).free
+        except OSError:
+            continue
+        if free > best_free:
+            best, best_free = c, free
+    return best
+
+
+def _hf_token() -> Optional[str]:
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if tok:
+        return tok
+    try:  # Kaggle secret named HF_TOKEN (optional: raises anonymous rate limits)
+        from kaggle_secrets import UserSecretsClient  # type: ignore
+        return UserSecretsClient().get_secret("HF_TOKEN")
+    except Exception:
+        return None
+
+
+def _hf_hub():
+    try:
+        import huggingface_hub  # noqa: F401
+    except ImportError:
+        import subprocess
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub"], check=False)
+    import huggingface_hub
+    return huggingface_hub
+
+
+def _remote_size(item: DLItem, token: Optional[str]) -> Optional[int]:
+    try:
+        api = _hf_hub().HfApi(token=token)
+        if item.path:
+            info = api.get_paths_info(item.repo, [item.path], repo_type="dataset")
+            return int(info[0].size) if info else None
+        import fnmatch
+        prefixes = {p.split("*")[0].rsplit("/", 1)[0] for p in item.patterns}
+        total = 0
+        for pre in prefixes:
+            for f in api.list_repo_tree(item.repo, path_in_repo=pre or None, repo_type="dataset", recursive=True):
+                if getattr(f, "size", None) and any(fnmatch.fnmatch(f.path, p) for p in item.patterns):
+                    total += int(f.size)
+        return total
+    except Exception:
+        return None
+
+
+def _http_get(url: str, dest: str, token: Optional[str], retries: int = 5):
+    """Resumable HTTP download (fallback when huggingface_hub cannot be used)."""
+    import urllib.request
+    for attempt in range(retries):
+        try:
+            have = os.path.getsize(dest) if os.path.exists(dest) else 0
+            headers = {"User-Agent": "silvanet-downloader"}
+            if have:
+                headers["Range"] = f"bytes={have}-"
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+                total = int(r.headers.get("Content-Length", 0)) + have
+                mode = "ab" if (have and r.status == 206) else "wb"
+                with open(dest, mode) as fh, tqdm(total=total, initial=have if mode == "ab" else 0, unit="B",
+                                                  unit_scale=True, desc=os.path.basename(dest)) as bar:
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        if hasattr(bar, "update"):
+                            bar.update(len(chunk))
+            return
+        except Exception as e:
+            wait = 5 * 2 ** attempt
+            print(f"    download error ({str(e)[:120]}); retry {attempt + 1}/{retries} in {wait}s")
+            time.sleep(wait)
+    raise RuntimeError(f"failed to download {url}")
+
+
+def _safe_extract(archive: str, dest: str):
+    """Extract zip/tar archives, refusing members that would escape `dest` (zip-slip)."""
+    dest_abs = os.path.abspath(dest)
+    def inside(p):
+        return os.path.abspath(os.path.join(dest_abs, p)).startswith(dest_abs + os.sep)
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as z:
+            members = [m for m in z.namelist() if inside(m)]
+            for m in tqdm(members, desc=f"extract {os.path.basename(archive)}", leave=False):
+                z.extract(m, dest_abs)
+    elif tarfile.is_tarfile(archive):
+        with tarfile.open(archive) as t:
+            members = [m for m in t.getmembers() if inside(m.name) and (m.isfile() or m.isdir())]
+            t.extractall(dest_abs, members=members)
+    else:
+        raise RuntimeError(f"{archive} is not a zip/tar archive")
+
+
+def _download_file(item: DLItem, dest_dir: str, token: Optional[str]) -> str:
+    out = os.path.join(dest_dir, "_downloads")
+    ensure_dir(out)
+    try:
+        return _hf_hub().hf_hub_download(repo_id=item.repo, filename=item.path, repo_type="dataset",
+                                         local_dir=out, token=token)
+    except Exception as e:
+        print(f"    huggingface_hub download failed ({str(e)[:120]}); falling back to plain HTTP")
+        from urllib.parse import quote
+        dest = os.path.join(out, item.path.replace("/", "__"))
+        _http_get(f"https://huggingface.co/datasets/{item.repo}/resolve/main/{quote(item.path)}", dest, token)
+        return dest
+
+
+def _download_patterns(item: DLItem, dest_dir: str, token: Optional[str]):
+    hub = _hf_hub()
+    for attempt in range(6):
+        try:
+            hub.snapshot_download(repo_id=item.repo, repo_type="dataset", allow_patterns=list(item.patterns),
+                                  local_dir=dest_dir, token=token, max_workers=8)
+            return
+        except Exception as e:  # anonymous rate limits (HTTP 429) clear after a few minutes
+            wait = 30 * (attempt + 1)
+            print(f"    per-file download interrupted ({str(e)[:120]}); resuming in {wait}s")
+            time.sleep(wait)
+    raise RuntimeError(f"failed to download {item.repo} {item.patterns}")
+
+
+def fetch_item(item: DLItem, dest_dir: str, cfg: Config, token: Optional[str]) -> bool:
+    tag = item.path or "+".join(item.patterns)
+    import hashlib
+    digest = hashlib.sha1(f"{item.repo}|{item.path}|{'|'.join(item.patterns)}".encode()).hexdigest()[:12]
+    marker = os.path.join(dest_dir, f".done_{_slug(os.path.basename(item.path) or item.patterns[0])[:24]}_{digest}")
+    if os.path.exists(marker):
+        return True
+    ensure_dir(dest_dir)
+    size = _remote_size(item, token)
+    is_archive = item.path.lower().endswith((".zip", ".tar", ".tar.gz", ".tgz"))
+    need = int((size or 0) * (2.05 if is_archive else 1.05)) + (1 << 30)
+    free = shutil.disk_usage(dest_dir).free
+    print(f"    {item.repo} :: {tag}  ({(size or 0) / 1e9:.2f} GB; free {free / 1e9:.1f} GB)")
+    if size and free < need:
+        print(f"    NOT ENOUGH DISK: need ~{need / 1e9:.1f} GB at {dest_dir}. Set --data_root to a larger disk.")
+        return False
+    try:
+        if item.path:
+            local = _download_file(item, dest_dir, token)
+            if is_archive:
+                _safe_extract(local, dest_dir)
+                if not cfg.keep_archives:
+                    os.remove(local)
+        else:
+            _download_patterns(item, dest_dir, token)
+    except Exception as e:
+        print(f"    FAILED: {str(e)[:300]}")
+        if "Name or service not known" in str(e) or "Temporary failure" in str(e) or "URLError" in type(e).__name__:
+            print("    -> no internet? On Kaggle enable: Notebook settings > Internet > On")
+        return False
+    with open(marker, "w") as fh:
+        fh.write(f"{item.repo} {tag} {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    return True
+
+
+def fetch_dataset(cfg: Config, key: str, need_train: bool) -> Optional[str]:
+    token = _hf_token()
+    root = os.path.join(resolve_data_root(cfg), key)
+    plan = download_plan(key, cfg)
+    for i in range(len(plan)):  # a source finished by an earlier run is reused without touching the network
+        dest = os.path.join(root, f"src{i}")
+        if os.path.isdir(dest) and _probe(key, dest, need_train, cfg):
+            return dest
+    for i, alt in enumerate(plan):
+        items = [it for it in alt if need_train or not it.train_only]
+        print(f"  [{key}] downloading (source {i + 1}/{len(plan)}) -> {root}/src{i}")
+        dest = os.path.join(root, f"src{i}")
+        if all(fetch_item(it, dest, cfg, token) for it in items):
+            _DIR_INDEX.clear()
+            if _probe(key, dest, need_train, cfg):
+                return dest
+            print(f"  [{key}] source {i + 1} downloaded but its layout was not recognised; trying the next one")
+    return None
+
+
+def prepare_datasets(cfg: Config, need_train: bool) -> Dict[str, Optional[str]]:
+    """Make every dataset the task needs available: reuse attached Kaggle inputs or earlier downloads,
+    download only what is missing (download='auto'), everything (='always') or nothing (='never')."""
+    status: Dict[str, Optional[str]] = {}
+    if cfg.download == "never":
+        return status
+    print(f"\n=== Datasets for task={cfg.task} (download={cfg.download}, data_root={resolve_data_root(cfg)}) ===")
+    for key in TASK_DATASETS[cfg.task]:
+        nt = need_train and key != "hide"           # HIDE is test-only (zero-shot)
+        found = locate(cfg, key, nt) if cfg.download == "auto" else None
+        if found:
+            print(f"  [{key}] available at {found}")
+            status[key] = found
+            continue
+        status[key] = fetch_dataset(cfg, key, nt)
+        if status[key] is None:
+            print(f"  [{key}] could not be obtained automatically; attach it as a Kaggle input or set --{DATASET_HINT[key]}")
+    return status
 
 
 # ==============================================================================
@@ -921,17 +1258,20 @@ def _cap(samples: List[Sample], n: int) -> List[Sample]:
 
 
 def build_task_data(cfg: Config, need_train: bool = True) -> TaskData:
+    """Assemble train/val/test sets. Datasets are located among the configured paths, attached Kaggle
+    inputs and earlier downloads (see prepare_datasets, which runs first in `run`)."""
     td = TaskData()
     tasks = ["deblur", "derain", "denoise", "defocus"] if cfg.task == "all_in_one" else [cfg.task]
     val_pool: List[Sample] = []
     patch0 = cfg.progressive[0][1]
     print(f"\n=== Data: task={cfg.task} ===")
     for t in tasks:
+        tr: List[Sample] = []
         if t == "deblur":
-            root = discover_root(cfg, cfg.path_gopro, lambda d: len(gopro_samples(d, "test")) > 0, ["gopro"], "GoPro")
+            root = locate(cfg, "gopro", need_train) or locate(cfg, "gopro", False)
             tr = gopro_samples(root, "train") if (root and need_train) else []
             te = gopro_samples(root, "test") if root else []
-            hroot = discover_root(cfg, cfg.path_hide, lambda d: len(hide_samples(d)) > 0, ["hide"], "HIDE")
+            hroot = locate(cfg, "hide", False)
             hide = hide_samples(hroot) if hroot else []
             if te:
                 td.tests["GoPro"] = EvalDataset(_cap(te, cfg.max_test_images), "GoPro")
@@ -939,41 +1279,43 @@ def build_task_data(cfg: Config, need_train: bool = True) -> TaskData:
                 td.tests["HIDE"] = EvalDataset(_cap(hide, cfg.max_test_images), "HIDE")
             print(f"  GoPro train={len(tr)} test={len(te)} | HIDE test={len(hide)} (zero-shot, never trained on)")
         elif t == "derain":
-            root = discover_root(cfg, cfg.path_rain13k, lambda d: len(rain_samples(d, "test", "Rain100L")) > 0,
-                                 ["rain"], "Rain13K")
+            root = locate(cfg, "rain13k", need_train) or locate(cfg, "rain13k", False)
             tr = rain_samples(root, "train") if (root and need_train) else []
             for sub in RAIN_TEST_SETS:
                 s = rain_samples(root, "test", sub) if root else []
                 if s:
                     td.tests[sub] = EvalDataset(_cap(s, cfg.max_test_images), sub)
-                print(f"  {sub}: {len(s)} pairs")
+                print(f"  {sub}: {len(s)} pairs" + ("  (the official Test100 split has 98)" if sub == "Test100" else ""))
             print(f"  Rain13K train={len(tr)}")
         elif t == "denoise":
-            root = discover_root(cfg, cfg.path_sidd, lambda d: len(sidd_samples(d)) > 0 or sidd_val_mats(d) is not None,
-                                 ["sidd"], "SIDD")
+            root = locate(cfg, "sidd", need_train) or locate(cfg, "sidd", False)
             allp = sidd_samples(root) if root else []
             mats = sidd_val_mats(root) if root else None
+            vpng = sidd_val_png(root) if (root and not mats) else []
             if mats:
                 td.tests["SIDD"] = MatBlockDataset(*mats)
-                tr = allp
+                tr, test_desc = allp, "1280 official validation blocks (.mat)"
+            elif vpng:
+                td.tests["SIDD"] = EvalDataset(vpng, "SIDD")
+                tr, test_desc = allp, f"{len(vpng)} official validation blocks (PNG)"
             else:
-                # SIDD-Small has no test split: hold out whole scenes and flag it as non-standard
+                # no official blocks: hold out whole scenes and flag it as non-standard
                 tr, held = split_holdout(allp, max(8, len(allp) // 10), cfg.seed + 7)
                 if held:
                     td.tests["SIDD"] = EvalDataset(held, "SIDD")
-                    td.notes.append("SIDD: validation .mat blocks not found; reported on held-out SIDD-Small "
-                                    "scenes (full images). Not comparable to the official 1280-block protocol.")
-            print(f"  SIDD train={len(tr)} test={'1280 val blocks' if mats else len(td.tests.get('SIDD', []))}")
+                    td.notes.append("SIDD: official validation blocks not found; reported on held-out scenes "
+                                    "(full images). Not comparable to the 1280-block protocol.")
+                test_desc = f"{len(held)} held-out scenes (non-standard)"
+            print(f"  SIDD train={len(tr)} test={test_desc}")
             if need_train and tr:
-                tr, _held_val = split_holdout(tr, max(1, cfg.val_images // len(tasks)), cfg.seed)
-                val_pool.extend(_held_val)
-                tr = precrop_large(tr, os.path.join(cfg.work_dir, "cache_sidd_tiles"))
+                tr, held_val = split_holdout(tr, max(1, cfg.val_images // len(tasks)), cfg.seed)
+                val_pool.extend(held_val)
+                tr = precrop_large(tr, os.path.join(resolve_data_root(cfg), "cache_sidd_tiles"))
                 td.train.append(TrainCropDataset(tr, patch0, t))
                 continue
         elif t == "defocus":
             mode = cfg.dpdd_mode if cfg.task == "defocus" else "single"
-            root = discover_root(cfg, cfg.path_dpdd, lambda d: len(dpdd_samples(d, "test")) > 0,
-                                 ["dpdd", "dd_dp", "defocus", "dual"], "DPDD")
+            root = locate(cfg, "dpdd", need_train) or locate(cfg, "dpdd", False)
             tr = dpdd_samples(root, "train", mode) if (root and need_train) else []
             te = dpdd_samples(root, "test", mode) if root else []
             if te:
@@ -987,7 +1329,7 @@ def build_task_data(cfg: Config, need_train: bool = True) -> TaskData:
             val_pool.extend(va)
             td.train.append(TrainCropDataset(tr, patch0, t))
         elif need_train:
-            td.notes.append(f"{t}: no training pairs found (check paths); task skipped for training.")
+            td.notes.append(f"{t}: no training pairs found (download failed or dataset not attached); task skipped for training.")
     if val_pool:
         td.val = EvalDataset(val_pool, "val", center_crop=cfg.val_crop)
     for n in td.notes:
@@ -1900,7 +2242,7 @@ def teardown_distributed():
 
 def _ddp_entry(local_rank: int, world: int, cfg_dict: Dict[str, Any], port: int):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port), RANK=str(local_rank),
-                      WORLD_SIZE=str(world), LOCAL_RANK=str(local_rank))
+                      WORLD_SIZE=str(world), LOCAL_RANK=str(local_rank), SILVANET_DATA_READY="1")
     run(Config(**cfg_dict))
 
 
@@ -3169,7 +3511,7 @@ def tiny_overrides() -> Dict[str, Any]:
 def run_smoke(cfg: Config) -> Dict[str, Any]:
     root = make_synthetic_datasets(os.path.join(cfg.work_dir, "smoke_data"))
     scfg = dataclasses.replace(
-        cfg, **tiny_overrides(), mode="full", task="deblur", device="cpu", kaggle_input_root=root,
+        cfg, **tiny_overrides(), mode="full", task="deblur", device="cpu", kaggle_input_root=root, download="never",
         path_gopro=os.path.join(root, "missing_on_purpose"), path_hide=os.path.join(root, "HIDE"),
         run_name="smoke", total_iters=24, warmup_iters=4, progressive=((0.5, 32, 2), (0.5, 48, 2)),
         val_every=12, ckpt_every=12, log_every=4, val_images=3, val_crop=48, explain_crop=64, lam_steps=3,
@@ -3264,11 +3606,20 @@ def run(cfg: Config) -> Dict[str, Any]:
     if cfg.mode == "report":
         write_report(cfg)
         return {}
+    data_modes = ("full", "train", "eval", "explain", "ablate", "profile", "download")
+    if cfg.mode in data_modes and dist_env()[1] == 1:   # single process: before any DDP worker exists
+        prepare_datasets(cfg, need_train=cfg.mode in ("full", "train", "ablate", "profile", "download"))
+    if cfg.mode == "download":
+        return {}
     if maybe_spawn_ddp(cfg):  # one process per GPU did the whole run; rank 0 wrote everything
         return load_json(os.path.join(cfg.run_dir, "results.json"), {}) or {}
     cfg = setup_distributed(cfg)
     rank, world, _ = dist_env()
     main_rank = rank == 0
+    if world > 1 and cfg.mode in data_modes and not os.environ.get("SILVANET_DATA_READY"):
+        if main_rank:  # launched by torchrun: rank 0 downloads, the others wait
+            prepare_datasets(cfg, need_train=cfg.mode in ("full", "train", "ablate", "profile"))
+        torch.distributed.barrier()
     if cfg.mode == "ablate":
         store = run_ablations(cfg)
         teardown_distributed()

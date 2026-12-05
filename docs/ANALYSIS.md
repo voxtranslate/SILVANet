@@ -4,7 +4,7 @@ This document explains every change from `legacy/sina_net_v2.py` (the code that 
 Kaggle log) to `silvanet.py`.
 
 **Honesty note.** Nothing here has been trained on a GPU yet. The code is verified on CPU by
-54 unit tests (including a real 2-process DDP run on the gloo backend) and an end-to-end synthetic smoke run. Every number in the final tables must come
+65 unit tests (including a real 2-process DDP run on the gloo backend and offline tests of the downloader) and an end-to-end synthetic smoke run. Every number in the final tables must come
 from your own Kaggle run. The design targets the documented failure modes of Restormer, and the
 ablation suite measures whether each component actually pays for itself.
 
@@ -23,9 +23,9 @@ ablation suite measures whether each component actually pays for itself.
 | 7 | Loss trades PSNR away | LPIPS (0.1) + SSIM (0.5) loss (l.116) for a PSNR benchmark. | Charbonnier + 0.1 orthonormal-FFT L1 (frequency loss, MIMO-UNet/FFTformer style). LPIPS is optional. |
 | 8 | Tiny training signal | Patch 128, batch 3 (l.85-87). | Progressive patches 128->192->256 with batch 8/4/2. Gradient checkpointing keeps it within 16 GB. |
 | 9 | Train/test inconsistency | `GroupNorm(1, C)` normalises over H*W (l.793-819). The Wiener unit and coherence gate take **whole-row FFTs**. All three depend on image size. TLC (Chu et al., ECCV'22) measured this effect at **0.65 dB** for Restormer on GoPro (32.92 -> 33.57 with test-time local statistics). | Per-pixel LayerNorm. Every new operator has compact, fixed support, which `tests/test_silvanet.py::test_footprint_locality` proves. |
-| 10 | DPDD and SIDD never found | The generic scanner requires a literal `train` folder (l.439). DPDD uses `train_c`, SIDD has no split folders, and Kaggle moved datasets under `/kaggle/input/datasets/<owner>/<slug>`. | Layout-aware loaders (`dpdd_samples`, `sidd_samples`, `.mat` validation blocks) plus `discover_root`, which searches `/kaggle/input` when a configured path is empty. |
+| 10 | DPDD and SIDD never found | The datasets were not attached to the notebook at all. On top of that, the generic scanner requires a literal `train` folder (l.439): DPDD uses `train_c`, SIDD has no split folders, and Kaggle moved datasets under `/kaggle/input/datasets/<owner>/<slug>`. | **Automatic download** of every missing dataset from verified mirrors (section 4). Layout-aware loaders for every source layout, including the `.mat` and PNG SIDD validation blocks. `discover_root` searches the configured path, `/kaggle/input` and the download folder. |
 | 11 | DPDD precision | DPDD ships 16-bit PNGs. `PIL.convert('RGB')` (l.536) truncates them to 8 bits. | `read_image` uses OpenCV `IMREAD_UNCHANGED` and divides by 65535. |
-| 12 | Test100 98/100 pairs | Exact-basename matching only. | Matching by relative path, then stem, then token-normalised stem (`rain-001` <-> `norain-001`), then index (with a report of what was done). |
+| 12 | *(not a bug)* Test100 98 pairs | An earlier version of this table called this a matching bug. It is not: the official Test100 split distributed with Restormer contains **98** pairs (verified from the archive). | Kept as is. Pairing still falls back to stem and token-normalised names (`rain-001` <-> `norain-001`) for mirrors that rename files. |
 | 13 | 448 ms per 256x256 image; FLOPs not comparable | fp32-forced FFT/einsum; 49x materialised `unfold` neighbourhoods; a 1x1 conv on 10*C raw-PSD channels with values up to 1e5. thop was measured at **256x256**, while the table's Restormer figure (35.31) is 140.99 GMACs / 4, i.e. **128x128**. thop also ignores FFT/unfold/einsum. | `FlopCounterMode` + analytic FFT/grid-sample/attention MACs, reported at 128x128 **and** 256x256, plus AMP latency at 256 and 720p and peak memory. |
 | 14 | Leaky validation | A random 3% of crops (consecutive GoPro frames are near-duplicates). | Whole sequences or scenes are held out (`split_holdout`), with a guard band when no sequence ids exist. |
 
@@ -82,13 +82,47 @@ emulation penalty nor the slow GPU backward of `grid_sample`. **Verify on your G
 `--mode profile`**: it prints GPU s/step, loader s/batch, which of the two is the bottleneck,
 per-module forward time, and the projected hours.
 
-## 4. Running it on Kaggle (T4 x2)
+## 4. Datasets: automatic download
+
+Every dataset a task needs is now obtained automatically (`--download auto`, the default). The
+code first reuses attached Kaggle inputs and earlier downloads, and downloads only what is still
+missing. `--mode download` fetches without training. Restormer's original Google Drive files now
+return 404, so the code uses Hugging Face mirrors. Each source below was checked on 2026-12-05:
+the repo exists and is public, and the folder layout was read from each archive's central
+directory.
+
+| Task | Dataset | Source (first choice -> fallback) | Size |
+|---|---|---|---|
+| deblur | GoPro train + test | `laoduanaaa/Image_Restoration_Datasets` (mirror of Restormer's zips: `train/{input,target}` 2103, `test/GoPro` 1111) -> `snah/GOPRO_Large` (official) | 4.1 + 2.4 GB |
+| deblur | HIDE (test only) | same mirror, `test/HIDE` 2025 | 4.2 GB |
+| derain | Rain13K + Rain100H/L, Test100/1200/2800 | same mirror (13711 train; 100/100/98/1200/2800 test) -> `dronefreak/Rain13K` | 1.2 + 1.4 GB |
+| denoise | SIDD-Medium sRGB + official 1280 validation blocks | `cdtrejo/sidd-medium-lmdb` (per-file PNGs) + mirror `val.zip` / `test1.zip` (`.mat`) -> mirror `train.zip` | ~13 GB (`--sidd_pairs 010`: ~6.6 GB) + 0.8 GB |
+| defocus | DPDD (C, L, R views) | mirror (`{split}/{inputC,inputL,inputR,target}`) -> `JacobLinCool/DPDD` (original `dd_dp_dataset_png`) | 11.8 + 2.6 GB |
+
+Notes:
+
+- **Kaggle needs Internet on** (Notebook settings > Internet). Downloads go to a scratch folder
+  (`/kaggle/tmp/silvanet_data`, or `/tmp/silvanet_data`), not to `/kaggle/working`, which only
+  persists 20 GB. Override with `--data_root`.
+- Free disk space is checked before each archive. Archives are deleted after extraction, and
+  extraction refuses paths that would escape the target folder.
+- Optional: a Kaggle secret or environment variable `HF_TOKEN` raises Hugging Face's anonymous
+  rate limits.
+- Tested for real in this environment: SIDD validation blocks (the PNG copy matches the official
+  `.mat` bit for bit), all five Rain test sets, GoPro test and HIDE. The training archives (GoPro
+  4.1 GB, Rain13K 1.2 GB, SIDD 13 GB, DPDD 11.8 GB) were not downloaded here. Their layouts were
+  read from the archives and are covered by replica tests.
+- The datasets keep their original licences. The mirrors are third-party re-uploads of the
+  official files.
+
+## 5. Running it on Kaggle (T4 x2)
 
 Save the file into the working directory once (a notebook cell starting with
 `%%writefile silvanet.py`, or upload it). Then run it **as a script**, so that DDP can start one
 process per GPU:
 
 ```bash
+python silvanet.py --mode download --task deblur     # optional: fetch missing datasets only
 python silvanet.py --mode profile --task deblur      # 1 min: confirms GPU time per step and projected hours
 python silvanet.py --mode full --task deblur --total_iters 150000
 ```
@@ -124,7 +158,7 @@ does this automatically).
 
 ---
 
-## 5. What gets produced (`runs/<run>/`)
+## 6. What gets produced (`runs/<run>/`)
 
 | Output | Content |
 |---|---|
@@ -145,7 +179,7 @@ does this automatically).
 
 ---
 
-## 6. Ablation suite (`ABLATIONS` in `silvanet.py`)
+## 7. Ablation suite (`ABLATIONS` in `silvanet.py`)
 
 Each row is trained with an identical recipe and budget and evaluated at full resolution:
 full model; FLTA-only; OSLA-only; OSLA without steering; OSLA without the head fan;

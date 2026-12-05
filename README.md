@@ -8,7 +8,7 @@ uncertainty and fidelity, ablations, and paper-ready tables and figures.
 * `silvanet.py`: the framework (run `python silvanet.py --mode smoke` for a CPU self-test)
 * `docs/ANALYSIS.md`: diagnosis of the v2 Kaggle log, Restormer limitations, design rationale, sources
 * `legacy/sina_net_v2.py`: the previous SINA-Net v2 script, kept verbatim for reference
-* `tests/test_silvanet.py`: 54 CPU unit tests, including a 2-process DDP run (`python -m pytest -q tests/`)
+* `tests/test_silvanet.py`: 65 CPU unit tests, including a 2-process DDP run and downloader tests (`python -m pytest -q tests/`)
 
 ## What is new
 
@@ -54,7 +54,7 @@ python silvanet.py --mode full --task deblur --total_iters 150000
 python silvanet.py --mode ablate --task deblur --ablation_iters 20000
 ```
 
-Use `--task derain|denoise|defocus` for the other benchmarks. Dataset paths are auto-discovered
+Datasets that are not attached are **downloaded automatically** (GoPro, HIDE, Rain13K with its five test sets, SIDD, DPDD; see `docs/ANALYSIS.md` section 4). Turn on Internet in the Kaggle notebook settings. Use `--task derain|denoise|defocus` for the other benchmarks. Dataset paths are auto-discovered
 under `/kaggle/input` when the configured paths are empty. See `docs/ANALYSIS.md` for
 multi-session resume (`--resume_from`) and the list of produced tables and figures.
 
