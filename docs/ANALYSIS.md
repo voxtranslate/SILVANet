@@ -4,7 +4,7 @@ This document explains every change from `legacy/sina_net_v2.py` (the code that 
 Kaggle log) to `silvanet.py`.
 
 **Honesty note.** Nothing here has been trained on a GPU yet. The code is verified on CPU by
-65 unit tests (including a real 2-process DDP run on the gloo backend and offline tests of the downloader) and an end-to-end synthetic smoke run. Every number in the final tables must come
+71 unit tests (including real 2-process DDP and torchrun runs on the gloo backend, downloader, checkpoint and budget tests) and an end-to-end synthetic smoke run. Every number in the final tables must come
 from your own Kaggle run. The design targets the documented failure modes of Restormer, and the
 ablation suite measures whether each component actually pays for itself.
 
@@ -116,6 +116,29 @@ Notes:
   official files.
 
 ## 5. Running it on Kaggle (T4 x2)
+
+**Batch size, time budget and checkpoints.**
+
+- *Auto batch* (`--batch_mode auto`): at each progressive patch size the trainer measures the
+  largest batch whose real forward+backward fits each GPU, keeps 85% of it (up to
+  `--max_batch_per_gpu 32`), and multiplies by the GPU count.
+- *Multi-crop loading*: each decoded 1280x720 frame gives up to 4 crops, so Kaggle's 4 CPUs keep
+  up with the larger batches.
+- *Time budget* (`--time_budget_hours`, default 10 on Kaggle): after 40 iterations the speed is
+  measured and the cosine schedule and stages are shortened to finish inside the session
+  (`--budget_mode fit`). With `--budget_mode pause`, training stops at the budget and resumes
+  next session.
+- *Checkpoints*:
+  - `latest.pth`: every `ckpt_every` iterations and at least every 20 minutes.
+  - `ckpt_XXXXXXX.pth`: every `save_every`=5000 iterations; the last 3 are kept.
+  - `best_ema.pth`: best validation score.
+  - `<run>_final_ema_fp16.pth`: deployable EMA weights.
+  - `checkpoints.json`: manifest of every save.
+  - Saved on interrupt / SIGTERM.
+- *Resume*: `--resume_from auto` resumes from the run folder, or from a previous session's output
+  attached under `/kaggle/input`. If the newest checkpoint is corrupt, it falls back to an older one.
+- *Pasted into a notebook cell?* The code recovers its own source, writes it to a file, and starts
+  it with `torchrun`, so both T4s use DDP instead of the slower DataParallel.
 
 Save the file into the working directory once (a notebook cell starting with
 `%%writefile silvanet.py`, or upload it). Then run it **as a script**, so that DDP can start one

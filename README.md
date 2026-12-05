@@ -8,7 +8,7 @@ uncertainty and fidelity, ablations, and paper-ready tables and figures.
 * `silvanet.py`: the framework (run `python silvanet.py --mode smoke` for a CPU self-test)
 * `docs/ANALYSIS.md`: diagnosis of the v2 Kaggle log, Restormer limitations, design rationale, sources
 * `legacy/sina_net_v2.py`: the previous SINA-Net v2 script, kept verbatim for reference
-* `tests/test_silvanet.py`: 65 CPU unit tests, including a 2-process DDP run and downloader tests (`python -m pytest -q tests/`)
+* `tests/test_silvanet.py`: 71 CPU unit tests, including DDP/torchrun runs, downloader and checkpoint tests (`python -m pytest -q tests/`)
 
 ## What is new
 

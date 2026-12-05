@@ -206,7 +206,18 @@ class Config:
     multi_gpu: str = "auto"       # auto (DDP when >1 GPU and run as a script, else DataParallel) | ddp | dp | off
     compile: bool = False         # torch.compile the training model (fuses OSLA/SW-FFN elementwise ops; first steps slow)
     ddp_port: int = 29533
-    resume_from: str = ""         # Kaggle multi-session: path to a previous latest.pth (e.g. an attached output dataset)
+    resume_from: str = "auto"     # auto: newest run_dir checkpoint, else <kaggle_input_root>/**/<run_name>/latest.pth
+                                  # (previous session's output attached as input); or a .pth file / run folder
+    batch_mode: str = "auto"      # auto: largest batch that fits each GPU at every patch size | fixed: `progressive`
+    max_batch_per_gpu: int = 32
+    auto_batch_margin: float = 0.85
+    crops_per_image: int = 0      # crops cut from each decoded frame (0 = auto: 4 for big batches)
+    time_budget_hours: float = 10.0 if os.path.isdir("/kaggle") else 0.0   # Kaggle sessions stop at 12 h
+    budget_mode: str = "fit"      # fit: shorten the schedule to finish in budget | pause: stop at budget, resume next session
+    save_every: int = 5_000       # numbered ckpt_XXXXXXX.pth (full state)
+    save_every_minutes: float = 20.0   # refresh latest.pth at least this often
+    keep_last: int = 3            # numbered checkpoints kept (latest.pth and best_ema.pth always kept)
+    config_json: str = ""         # load all settings from a JSON file (used by the notebook DDP launcher)
     log_every: int = 100
     val_every: int = 2_000
     ckpt_every: int = 2_000
@@ -285,6 +296,11 @@ def parse_config(argv: Optional[Sequence[str]] = None, **overrides) -> Config:
         parser.add_argument(f"--{f.name}", type=str, default=None)
     args, _unknown = parser.parse_known_args(argv)
     kwargs = {}
+    if args.config_json:
+        base = load_json(args.config_json, {}) or {}
+        names = {f.name for f in dataclasses.fields(Config)}
+        kwargs.update({k: (tuple(tuple(x) if isinstance(x, list) else x for x in v) if isinstance(v, list) else v)
+                       for k, v in base.items() if k in names})
     for f in dataclasses.fields(Config):
         raw = getattr(args, f.name, None)
         if raw is not None:
@@ -1074,16 +1090,23 @@ def _dihedral_np(a: np.ndarray, k: int) -> np.ndarray:
 
 
 class TrainCropDataset(Dataset):
-    """Random aligned crops + 8-way dihedral augmentation (Restormer protocol)."""
+    """Random aligned crops + 8-way dihedral augmentation (Restormer protocol). With crops > 1 one
+    decoded frame yields several independent crops (stacked), which cuts PNG decoding per crop."""
 
-    def __init__(self, samples: List[Sample], patch: int, name: str):
-        self.samples, self.patch, self.name = samples, patch, name
+    def __init__(self, samples: List[Sample], patch: int, name: str, crops: int = 1):
+        self.samples, self.patch, self.name, self.crops = samples, patch, name, crops
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, i):
         degs, clean = _read_sample_raw(self.samples[i])
+        if self.crops <= 1:
+            return self._crop(degs, clean)
+        pairs = [self._crop(degs, clean) for _ in range(self.crops)]
+        return torch.stack([a for a, _ in pairs]), torch.stack([b for _, b in pairs])
+
+    def _crop(self, degs, clean):
         p = self.patch
         h, w = clean[0].shape[:2]
         y, x = random.randint(0, max(0, h - p)), random.randint(0, max(0, w - p))
@@ -2254,14 +2277,66 @@ def maybe_spawn_ddp(cfg: Config) -> bool:
     if dist_env()[1] > 1 or not (cfg.device.startswith("cuda") and torch.cuda.device_count() > 1):
         return False
     main_mod = sys.modules.get("__main__")
-    if _ddp_entry.__module__ == "__main__" and not getattr(main_mod, "__file__", None):
-        print("multi-GPU: code is running from a notebook cell, so DDP cannot spawn workers -> using DataParallel.\n"
-              "  For full DDP speed run:  !python silvanet.py --mode full ...   (or !torchrun --nproc_per_node=2 silvanet.py ...)")
-        return False
     n = torch.cuda.device_count()
+    if _ddp_entry.__module__ == "__main__" and not getattr(main_mod, "__file__", None):
+        # Code pasted into a notebook cell: workers cannot import it, so write the cell's source to a
+        # file and start it with torchrun (DataParallel only if the source cannot be recovered).
+        src = notebook_source()
+        if src is None:
+            print("multi-GPU: notebook source not recoverable -> DataParallel (slower). For full DDP speed run:\n"
+                  "  %%writefile silvanet.py  (paste the code)  then  !python silvanet.py --mode full ...")
+            return False
+        path = os.path.join(ensure_dir(cfg.work_dir), "_silvanet_launch.py")
+        with open(path, "w") as fh:
+            fh.write(src)
+        launch_torchrun(path, cfg, n)
+        return True
+    print(f"multi-GPU: launching DistributedDataParallel on {n} GPUs (global batch is split across GPUs)")
     print(f"multi-GPU: launching DistributedDataParallel on {n} GPUs (global batch is split across GPUs)")
     torch.multiprocessing.spawn(_ddp_entry, args=(n, asdict(cfg), cfg.ddp_port), nprocs=n, join=True)
     return True
+
+
+def notebook_source() -> Optional[str]:
+    """Full source of this module when it was pasted into a notebook cell (IPython keeps each cell's
+    code in linecache), or the file it was loaded from."""
+    import inspect
+    import linecache
+    try:
+        f = inspect.getsourcefile(_ddp_entry) or inspect.getfile(_ddp_entry)
+    except (TypeError, OSError):
+        return None
+    if f and os.path.isfile(f):
+        with open(f) as fh:
+            src = fh.read()
+    else:
+        src = "".join(linecache.getlines(f)) if f else ""
+    if "class SILVANet" not in src or "def maybe_spawn_ddp" not in src:
+        return None
+    if 'if __name__ == "__main__"' not in src:
+        src += '\n\nif __name__ == "__main__":\n    main()\n'
+    return src
+
+
+def launch_torchrun(script: str, cfg: Config, nproc: int):
+    """Run `script` under torchrun with this exact configuration; stream its output here."""
+    import subprocess
+    cfg_path = os.path.join(ensure_dir(cfg.run_dir), "launch_config.json")
+    save_json(asdict(cfg), cfg_path)
+    cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={nproc}",
+           script, "--config_json", cfg_path]
+    env = dict(os.environ, SILVANET_DATA_READY="1", PYTHONUNBUFFERED="1")
+    print(f"multi-GPU: launching DistributedDataParallel on {nproc} GPUs via torchrun ({os.path.basename(script)})")
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+    try:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+    except KeyboardInterrupt:  # forwards the interrupt: workers save a checkpoint (SIGTERM handler)
+        proc.terminate()
+        proc.wait()
+        raise
+    if proc.wait() != 0:
+        raise RuntimeError(f"torchrun exited with code {proc.returncode} (see the log above)")
 
 
 def set_block_checkpointing(model: nn.Module, on: bool):
@@ -2305,7 +2380,34 @@ def load_best(model: nn.Module, run_dir: str) -> str:
     return "none"
 
 
+def search_max_batch(fits, cap: int) -> int:
+    """Largest b <= cap with fits(b) True (doubling, then binary search). 0 if even b=1 fails."""
+    good, b = 0, 1
+    while b <= cap and fits(b):
+        good, b = b, b * 2
+    lo, hi = good, min(b, cap + 1)          # fits(lo) True (or lo=0); hi fails or exceeds cap
+    while lo and hi - lo > 1:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
 class Trainer:
+    """Iteration-based trainer with:
+      * auto batch size: the largest batch that fits each GPU at every progressive patch size
+        (measured with real forward+backward passes, minus a safety margin),
+      * multi-crop loading: each decoded frame yields several crops (PNG decoding of 1280x720 frames,
+        not the GPU, limits large batches on Kaggle's 4 CPUs),
+      * time budget: the cosine schedule is shrunk to finish inside the session (`fit`), or training
+        pauses at the budget and resumes next session (`pause`),
+      * checkpoint management: latest.pth (every ckpt_every iters and every save_every_minutes),
+        numbered ckpt_XXXXXXX.pth every save_every iters (last keep_last kept), best_ema.pth,
+        checkpoints.json manifest, save on interrupt/SIGTERM, auto-resume (also from an attached
+        Kaggle output dataset) with fallback to an older checkpoint if the newest is corrupt."""
+
     def __init__(self, cfg: Config, model: nn.Module, data: TaskData, run_dir: str):
         self.cfg, self.model, self.data, self.run_dir = cfg, model, data, ensure_dir(run_dir)
         self.dev = torch.device(cfg.device)
@@ -2320,10 +2422,16 @@ class Trainer:
         self.ema = ModelEMA(model, cfg.ema_decay)
         self.criterion = RestorationLoss(cfg)
         self.it, self.best = 0, -float("inf")
+        self.total_iters = cfg.total_iters          # may be shrunk by the time budget; saved in checkpoints
+        self.batch_plan: Dict[str, int] = {}        # patch -> global batch (auto batch size)
         self.history: Dict[str, List[Dict[str, float]]] = {"train": [], "val": []}
+        self.manifest: List[Dict[str, Any]] = load_json(os.path.join(self.run_dir, "checkpoints.json"), []) or []
         self.rank, self.world, self.local = dist_env()
         self.dist = is_dist() and self.world > 1
         self.is_main = self.rank == 0
+        self.session_t0 = self.last_save_t = time.time()
+        self.stop_requested = False
+        self.paused = False
         if cfg.resume:
             self._resume()
         # ---- multi-GPU wrapping (after resume so every rank starts from the same state)
@@ -2336,6 +2444,7 @@ class Trainer:
         elif self.dev.type == "cuda" and torch.cuda.device_count() > 1 and cfg.multi_gpu in ("auto", "dp"):
             self.train_model = nn.DataParallel(model)
             self.mode = f"DataParallel x{torch.cuda.device_count()}"
+        self.n_gpu = self.world if self.dist else (torch.cuda.device_count() if self.mode.startswith("DataParallel") else 1)
         if cfg.compile:
             try:
                 self.train_model = torch.compile(self.train_model)
@@ -2344,76 +2453,236 @@ class Trainer:
                 print(f"  torch.compile unavailable ({str(e)[:120]}); continuing eager.")
 
     # ---- schedule ----
+    def warmup(self) -> int:
+        return min(self.cfg.warmup_iters, max(1, self.total_iters // 10))
+
     def lr_at(self, it: int) -> float:
-        c = self.cfg
-        if it < c.warmup_iters:
-            return c.lr * (it + 1) / c.warmup_iters
-        prog = (it - c.warmup_iters) / max(1, c.total_iters - c.warmup_iters)
+        c, wu = self.cfg, self.warmup()
+        if it < wu:
+            return c.lr * (it + 1) / wu
+        prog = (it - wu) / max(1, self.total_iters - wu)
         return c.min_lr + 0.5 * (c.lr - c.min_lr) * (1 + math.cos(math.pi * min(1.0, prog)))
 
     def stage_at(self, it: int) -> Tuple[int, int, int, int]:
         fr = [f for f, _, _ in self.cfg.progressive]
         tot = sum(fr)
-        end = 0
         for i, (f, p, b) in enumerate(self.cfg.progressive):
-            end = int(round(self.cfg.total_iters * sum(fr[: i + 1]) / tot))
+            end = int(round(self.total_iters * sum(fr[: i + 1]) / tot))
             if it < end or i == len(fr) - 1:
                 return i, p, b, max(end, it + 1)
         raise RuntimeError
 
-    def _loader(self, patch: int, batch: int, n_iters: int, seed: int) -> DataLoader:
-        for ds in self.data.train:
-            ds.patch = patch
-        if self.dist:  # the configured batch is GLOBAL: each rank takes its share
+    # ---- batch size ----
+    def _probe_per_gpu(self, patch: int) -> Optional[int]:
+        """Largest per-GPU batch whose real forward+backward fits in memory at this patch size."""
+        if self.dev.type != "cuda" or self.cfg.batch_mode != "auto":
+            return None
+        m = self.model
+        m.train()
+
+        def fits(b: int) -> bool:
+            failed = False
+            try:
+                x = torch.rand(b, self.cfg.in_channels, patch, patch, device=self.dev)
+                y = torch.rand(b, 3, patch, patch, device=self.dev)
+                with torch.autocast(device_type="cuda", dtype=self.amp_dtype, enabled=self.use_amp):
+                    pred, aux = m(x, return_aux=True)
+                loss, _ = self.criterion(pred, y, aux)
+                loss.backward()
+                del x, y, pred, aux, loss
+            except RuntimeError as e:
+                if not _is_oom(e):
+                    raise
+                failed = True
+            m.zero_grad(set_to_none=True)
+            torch.cuda.empty_cache()
+            return not failed
+
+        best = search_max_batch(fits, self.cfg.max_batch_per_gpu)
+        per = max(1, int(best * self.cfg.auto_batch_margin)) if best else 1
+        if self.dist:  # identical GPUs, but take the minimum so every rank uses the same batch
+            t = torch.tensor([per], device=self.dev)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+            per = int(t.item())
+        return per
+
+    def global_batch(self, patch: int, cfg_batch: int) -> int:
+        key = str(patch)
+        if key not in self.batch_plan:
+            per = self._probe_per_gpu(patch)
+            self.batch_plan[key] = cfg_batch if per is None else per * self.n_gpu
+            if self.is_main and per is not None:
+                print(f"  auto batch @ patch {patch}: {per}/GPU x {self.n_gpu} GPU = global {self.batch_plan[key]} "
+                      f"(configured {cfg_batch}; margin {self.cfg.auto_batch_margin})")
+        return self.batch_plan[key]
+
+    def crops_per_image(self, per_rank_batch: int) -> int:
+        k = self.cfg.crops_per_image
+        if k <= 0:  # auto: decode each frame once, cut several crops (keeps 4 CPU cores ahead of the GPUs)
+            k = 4 if per_rank_batch >= 16 else (2 if per_rank_batch >= 8 else 1)
+        while per_rank_batch % k:
+            k -= 1
+        return max(1, k)
+
+    def _loader(self, patch: int, batch: int, n_iters: int, seed: int) -> Tuple[DataLoader, int]:
+        if self.dist:  # the global batch is split across ranks
             batch = max(1, batch // self.world)
             seed = seed + 7919 * self.rank
+        k = self.crops_per_image(batch)
+        for ds in self.data.train:
+            ds.patch, ds.crops = patch, k
         concat = torch.utils.data.ConcatDataset(self.data.train)
-        sampler = BalancedInfiniteSampler([len(d) for d in self.data.train], n_iters * batch, seed)
+        sampler = BalancedInfiniteSampler([len(d) for d in self.data.train], n_iters * (batch // k), seed)
         workers = max(1, self.cfg.num_workers // self.world) if (self.dist and self.cfg.num_workers > 0) else self.cfg.num_workers
         kw = dict(num_workers=workers, pin_memory=self.dev.type == "cuda", drop_last=True,
                   persistent_workers=workers > 0)
         if workers > 0:
             kw["prefetch_factor"] = 4
-        return DataLoader(concat, batch_size=batch, sampler=sampler, **kw)
+        return DataLoader(concat, batch_size=batch // k, sampler=sampler, **kw), k
+
+    # ---- time budget ----
+    def _fit_budget(self, rate: float) -> bool:
+        """Shrink total_iters so training ends within the session budget. True if it changed."""
+        c = self.cfg
+        if c.time_budget_hours <= 0 or c.budget_mode != "fit" or rate <= 0:
+            return False
+        left = c.time_budget_hours * 3600 * 0.95 - (time.time() - self.session_t0)
+        fit = self.it + int(rate * max(0.0, left))
+        if fit >= self.total_iters:
+            return False
+        if self.dist:  # identical decision on every rank
+            t = torch.tensor([fit], device=self.dev)
+            torch.distributed.all_reduce(t, op=torch.distributed.ReduceOp.MIN)
+            fit = int(t.item())
+        old, self.total_iters = self.total_iters, max(self.it + 1, fit)
+        if self.is_main:
+            print(f"  time budget {c.time_budget_hours:.1f} h at {rate:.2f} it/s: schedule shortened "
+                  f"{old} -> {self.total_iters} iterations (LR cosine and progressive stages rescaled)")
+        return True
+
+    def _over_budget(self) -> bool:
+        c = self.cfg
+        return c.time_budget_hours > 0 and c.budget_mode == "pause" and \
+            time.time() - self.session_t0 > c.time_budget_hours * 3600 * 0.97
 
     # ---- checkpoints ----
+    def _state(self) -> Dict[str, Any]:
+        return {"model": self.model.state_dict(), "ema": self.ema.shadow.state_dict(), "ema_updates": self.ema.updates,
+                "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(), "iter": self.it, "best": self.best,
+                "total_iters": self.total_iters, "batch_plan": self.batch_plan, "history": self.history,
+                "config": asdict(self.cfg), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+    def _atomic_save(self, obj: Any, path: str) -> bool:
+        try:
+            torch.save(obj, path + ".tmp")
+            os.replace(path + ".tmp", path)
+            return True
+        except OSError as e:
+            print(f"  WARNING: could not save {path}: {e}")
+            return False
+
     def _save(self, name: str, ema_only: bool = False, val: Optional[float] = None):
+        """Kept for callers: best_ema.pth (EMA weights only) or a full training state."""
         if not self.is_main:
             return
         path = os.path.join(self.run_dir, name)
-        state = {"model": self.ema.shadow.state_dict(), "iter": self.it, "val_psnr": val,
-                 "config": asdict(self.cfg)} if ema_only else {
-            "model": self.model.state_dict(), "ema": self.ema.shadow.state_dict(), "ema_updates": self.ema.updates,
-            "opt": self.opt.state_dict(), "scaler": self.scaler.state_dict(), "iter": self.it, "best": self.best,
-            "history": self.history, "config": asdict(self.cfg)}
-        try:
-            torch.save(state, path + ".tmp")
-            os.replace(path + ".tmp", path)
-        except OSError as e:
-            print(f"  WARNING: could not save {path}: {e}")
+        if ema_only:
+            self._atomic_save({"model": self.ema.shadow.state_dict(), "iter": self.it, "val_psnr": val,
+                               "config": asdict(self.cfg)}, path)
+        else:
+            self._atomic_save(self._state(), path)
+
+    def checkpoint(self, reason: str):
+        """reason: 'interval' | 'time' | 'step' | 'interrupt' | 'final'. Writes latest.pth; 'step' and 'final'
+        also keep a numbered copy (rotated to keep_last) and every save updates checkpoints.json."""
+        if not self.is_main:
+            return
+        latest = os.path.join(self.run_dir, "latest.pth")
+        if not self._atomic_save(self._state(), latest):
+            return
+        self.last_save_t = time.time()
+        entry = dict(iter=self.it, reason=reason, file="latest.pth", time=time.strftime("%Y-%m-%d %H:%M:%S"),
+                     lr=self.lr_at(self.it), best_val=self.best if self.best > -float("inf") else None,
+                     total_iters=self.total_iters)
+        if reason in ("step", "final"):
+            name = f"ckpt_{self.it:07d}.pth"
+            try:
+                shutil.copy2(latest, os.path.join(self.run_dir, name))
+                entry["file"] = name
+            except OSError as e:
+                print(f"  WARNING: could not write {name}: {e}")
+            numbered = sorted(glob.glob(os.path.join(self.run_dir, "ckpt_*.pth")))
+            for old in numbered[: max(0, len(numbered) - self.cfg.keep_last)]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+        self.manifest.append(entry)
+        self.manifest = self.manifest[-200:]
+        save_json(self.manifest, os.path.join(self.run_dir, "checkpoints.json"))
+        save_json(self.history, os.path.join(self.run_dir, "history.json"))
+        if reason in ("step", "final", "interrupt"):
+            print(f"  checkpoint [{reason}] iter {self.it} -> {entry['file']}")
+
+    def export_final(self):
+        """Small deployable file: EMA weights in fp16 + config."""
+        if not self.is_main:
+            return
+        sd = {k: (v.half() if v.is_floating_point() else v) for k, v in self.ema.shadow.state_dict().items()}
+        self._atomic_save({"model_fp16": sd, "iter": self.it, "best_val": self.best, "config": asdict(self.cfg)},
+                          os.path.join(self.run_dir, f"{self.cfg.run_name}_final_ema_fp16.pth"))
+
+    def _resume_candidates(self) -> List[str]:
+        local = [os.path.join(self.run_dir, "latest.pth")] + \
+            sorted(glob.glob(os.path.join(self.run_dir, "ckpt_*.pth")), reverse=True)
+        local = [p for p in local if os.path.exists(p)]
+        if local:
+            return local
+        src = self.cfg.resume_from
+        found: List[str] = []
+        if src and src != "auto":
+            if os.path.isdir(src):
+                found = [os.path.join(src, "latest.pth")] + sorted(glob.glob(os.path.join(src, "ckpt_*.pth")), reverse=True)
+            else:
+                found = [src]
+        elif src == "auto" and os.path.isdir(self.cfg.kaggle_input_root):
+            # previous Kaggle session saved as a notebook output and attached as an input dataset
+            for d, _ in dir_index(self.cfg.kaggle_input_root, 8):
+                if os.path.basename(d) == self.cfg.run_name and os.path.exists(os.path.join(d, "latest.pth")):
+                    found.append(os.path.join(d, "latest.pth"))
+                    found += sorted(glob.glob(os.path.join(d, "ckpt_*.pth")), reverse=True)
+        return [p for p in found if os.path.exists(p)]
 
     def _resume(self):
-        p = os.path.join(self.run_dir, "latest.pth")
-        src = self.cfg.resume_from
-        if not os.path.exists(p) and src and os.path.exists(src):
-            shutil.copy(src, p)  # read-only Kaggle inputs -> writable run dir
-            best = os.path.join(os.path.dirname(src), "best_ema.pth")
-            if os.path.exists(best):
-                shutil.copy(best, os.path.join(self.run_dir, "best_ema.pth"))
-            print(f"Copied checkpoint from {src}")
-        if not os.path.exists(p):
-            return
-        try:
-            ck = torch.load(p, map_location="cpu", weights_only=False)
-            self.model.load_state_dict(ck["model"])
-            self.ema.shadow.load_state_dict(ck["ema"])
-            self.ema.updates = ck.get("ema_updates", 0)
-            self.opt.load_state_dict(ck["opt"])
-            self.scaler.load_state_dict(ck["scaler"])
-            self.it, self.best, self.history = ck["iter"], ck["best"], ck["history"]
-            print(f"Resumed {p}: iter {self.it}/{self.cfg.total_iters}, best val PSNR {self.best:.2f}")
-        except Exception as e:
-            print(f"  WARNING: resume failed ({str(e)[:200]}); training from scratch.")
+        cands = self._resume_candidates()
+        for p in cands:
+            if os.path.dirname(os.path.abspath(p)) != os.path.abspath(self.run_dir):
+                if self.is_main:  # copy from a read-only Kaggle input into the writable run dir
+                    for f in ("best_ema.pth", "history.json", "checkpoints.json"):
+                        s = os.path.join(os.path.dirname(p), f)
+                        if os.path.exists(s) and not os.path.exists(os.path.join(self.run_dir, f)):
+                            shutil.copy2(s, os.path.join(self.run_dir, f))
+                    print(f"Resuming from previous session: {p}")
+                self.manifest = load_json(os.path.join(os.path.dirname(p), "checkpoints.json"), self.manifest) or self.manifest
+            try:
+                ck = torch.load(p, map_location="cpu", weights_only=False)
+                self.model.load_state_dict(ck["model"])
+                self.ema.shadow.load_state_dict(ck["ema"])
+                self.ema.updates = ck.get("ema_updates", 0)
+                self.opt.load_state_dict(ck["opt"])
+                self.scaler.load_state_dict(ck["scaler"])
+                self.it, self.best, self.history = ck["iter"], ck["best"], ck["history"]
+                prev_cfg_total = ck.get("config", {}).get("total_iters", self.cfg.total_iters)
+                if prev_cfg_total == self.cfg.total_iters:   # keep a schedule the time budget shortened
+                    self.total_iters = ck.get("total_iters", self.cfg.total_iters)
+                self.batch_plan = {str(k): v for k, v in ck.get("batch_plan", {}).items()}
+                if self.is_main:
+                    print(f"Resumed {p}: iter {self.it}/{self.total_iters}, best val PSNR {self.best:.2f}")
+                return
+            except Exception as e:
+                print(f"  WARNING: could not load {p} ({str(e)[:160]}); trying an older checkpoint")
+        if cands:
+            print("  WARNING: no loadable checkpoint; training from scratch.")
 
     # ---- loops ----
     @torch.no_grad()
@@ -2452,29 +2721,70 @@ class Trainer:
         self.scaler.update()
         return pred, loss, logs
 
-    def train(self):
-        c = self.cfg
-        if self.it >= c.total_iters:
-            print(f"\nCheckpoint is already at iteration {self.it} >= total_iters={c.total_iters}: nothing to train.\n"
-                  f"(v2 silently skipped training in exactly this situation: 'Resumed from epoch 393' with epochs=15.)\n"
-                  f"Raise --total_iters to continue training.")
+    def _install_signal_handler(self):
+        import signal
+        import threading
+        if threading.current_thread() is not threading.main_thread():
             return
+        def handler(signum, frame):
+            self.stop_requested = True
+            print(f"\n  signal {signum}: saving a checkpoint before stopping...")
+        try:
+            signal.signal(signal.SIGTERM, handler)
+        except (ValueError, OSError):
+            pass
+
+    def train(self) -> bool:
+        """Returns True when training reached total_iters, False when it paused (budget/interrupt)."""
+        c = self.cfg
+        if self.it >= self.total_iters:
+            print(f"\nCheckpoint is already at iteration {self.it} >= total_iters={self.total_iters}: nothing to train.\n"
+                  f"Raise --total_iters to continue training.")
+            return True
         if not self.data.train:
             print("\nNo training data found; skipping training.")
-            return
+            return True
         if self.is_main:
-            print(f"\n=== Training {c.run_name}: iters {self.it}->{c.total_iters}, AMP={self.use_amp} ({self.amp_dtype}), "
-                  f"{self.mode}, grad_checkpoint={c.grad_checkpoint} ===")
+            print(f"\n=== Training {c.run_name}: iters {self.it}->{self.total_iters}, AMP={self.use_amp} ({self.amp_dtype}), "
+                  f"{self.mode}, batch={c.batch_mode}, budget={c.time_budget_hours:g} h ({c.budget_mode}), "
+                  f"saves: latest every {c.ckpt_every} it / {c.save_every_minutes:g} min, ckpt every {c.save_every} it ===")
         if self.dev.type == "cuda":
             torch.backends.cudnn.benchmark = True
+        self._install_signal_handler()
+        try:
+            self._loop()
+        except KeyboardInterrupt:
+            self.paused = True
+            print("\n  interrupted: saving checkpoint...")
+            self.checkpoint("interrupt")
+            raise
+        if self.paused:
+            self.checkpoint("interrupt")
+            if self.is_main:
+                print(f"  training paused at iter {self.it}/{self.total_iters}. Save this notebook version, attach its "
+                      f"output to the next session and run the same command: it resumes automatically.")
+            return False
+        self.checkpoint("final")
+        self.export_final()
+        if self.is_main and not os.path.exists(os.path.join(self.run_dir, "best_ema.pth")):
+            self._save("best_ema.pth", ema_only=True)
+        return True
+
+    def _loop(self):
+        c = self.cfg
         self.model.train()
         bad_steps, t_last, n_since, t_data = 0, time.time(), 0, 0.0
-        while self.it < c.total_iters:
-            si, patch, batch, end = self.stage_at(self.it)
-            loader = self._loader(patch, batch, end - self.it, c.seed + self.it)
-            pbar = tqdm(total=end - self.it, desc=f"stage{si} p{patch} b{batch}", leave=False, disable=not self.is_main)
-            t_fetch = time.time()
+        while self.it < self.total_iters:
+            si, patch, cfg_batch, end = self.stage_at(self.it)
+            batch = self.global_batch(patch, cfg_batch)
+            self.model.train()
+            loader, k = self._loader(patch, batch, end - self.it, c.seed + self.it)
+            pbar = tqdm(total=end - self.it, desc=f"stage{si} p{patch} b{batch}" + (f" ({k} crops/frame)" if k > 1 else ""),
+                        leave=False, disable=not self.is_main)
+            t_fetch, t_stage, n_stage, refit = time.time(), None, 0, False
             for deg, clean in loader:
+                if deg.dim() == 5:  # multi-crop: (B, k, C, p, p) -> (B*k, C, p, p)
+                    deg, clean = deg.flatten(0, 1), clean.flatten(0, 1)
                 t_data += time.time() - t_fetch
                 deg, clean = deg.to(self.dev, non_blocking=True), clean.to(self.dev, non_blocking=True)
                 lr = self.lr_at(self.it)
@@ -2502,8 +2812,14 @@ class Trainer:
                     self.ema.update(self.model)
                 self.it += 1
                 n_since += 1
+                n_stage += 1
                 if hasattr(pbar, "update"):
                     pbar.update(1)
+                # measure speed after 10 warm-up steps of the stage, then fit the schedule to the budget once
+                if n_stage == 10:
+                    t_stage = time.time()
+                elif t_stage is not None and n_stage == 40:
+                    refit = self._fit_budget(30 / max(time.time() - t_stage, 1e-6))
                 if self.is_main and (self.it % c.log_every == 0 or self.it == 1):
                     with torch.no_grad():
                         bpsnr = float(psnr_t(pred.detach().float().clamp(0, 1), clean).mean())
@@ -2516,28 +2832,37 @@ class Trainer:
                     if hasattr(pbar, "set_postfix"):
                         pbar.set_postfix(loss=f"{rec['loss']:.4f}", psnr=f"{bpsnr:.2f}", lr=f"{lr:.1e}",
                                          data=f"{100 * rec['data_frac']:.0f}%")
-                if self.is_main and (self.it % c.val_every == 0 or self.it == c.total_iters):
+                if self.is_main and (self.it % c.val_every == 0 or self.it == self.total_iters):
                     v = self.validate()
                     self.model.train()
                     self.history["val"].append(dict(iter=self.it, psnr=v))
-                    print(f"  [iter {self.it}] val PSNR (EMA, held-out train images) = {v:.3f} dB")
+                    print(f"  [iter {self.it}/{self.total_iters}] val PSNR (EMA, held-out train images) = {v:.3f} dB")
                     if v > self.best:
                         self.best = v
                         self._save("best_ema.pth", ema_only=True, val=v)
                     save_json(self.history, os.path.join(self.run_dir, "history.json"))
-                if self.it % c.ckpt_every == 0:
-                    self._save("latest.pth")
+                if c.save_every > 0 and self.it % c.save_every == 0:
+                    self.checkpoint("step")
+                elif self.it % c.ckpt_every == 0:
+                    self.checkpoint("interval")
+                elif c.save_every_minutes > 0 and time.time() - self.last_save_t > c.save_every_minutes * 60:
+                    self.checkpoint("time")
+                stop = self.stop_requested or self._over_budget()
+                if self.dist:
+                    flag = torch.tensor([float(stop)], device=self.dev)
+                    torch.distributed.all_reduce(flag, op=torch.distributed.ReduceOp.MAX)
+                    stop = flag.item() > 0
+                if stop:
+                    self.paused = True
+                    break
                 t_fetch = time.time()
-                if self.it >= end:
+                if self.it >= end or refit:   # stage finished, or the schedule was rescaled
                     break
             if hasattr(pbar, "close"):
                 pbar.close()
             del loader
-        self._save("latest.pth")
-        if self.is_main:
-            if not os.path.exists(os.path.join(self.run_dir, "best_ema.pth")):
-                self._save("best_ema.pth", ema_only=True)
-            save_json(self.history, os.path.join(self.run_dir, "history.json"))
+            if self.paused:
+                return
 
 
 # ==============================================================================
@@ -3416,7 +3741,8 @@ def run_ablations(cfg: Config) -> Dict[str, Any]:
                                    warmup_iters=min(cfg.warmup_iters, max(1, cfg.ablation_iters // 20)),
                                    progressive=((1.0, cfg.ablation_patch, cfg.ablation_batch),),
                                    val_every=max(1, cfg.ablation_iters // 4), ckpt_every=max(1, cfg.ablation_iters // 4),
-                                   run_name=f"{cfg.run_name}_abl_{_slug(name)}", tta=False)
+                                   run_name=f"{cfg.run_name}_abl_{_slug(name)}", tta=False, time_budget_hours=0.0,
+                                   batch_mode="fixed", resume_from="")
         main_rank = dist_env()[0] == 0
         if main_rank:
             print(f"\n######## ablation: {name}  {over}")
@@ -3512,6 +3838,7 @@ def run_smoke(cfg: Config) -> Dict[str, Any]:
     root = make_synthetic_datasets(os.path.join(cfg.work_dir, "smoke_data"))
     scfg = dataclasses.replace(
         cfg, **tiny_overrides(), mode="full", task="deblur", device="cpu", kaggle_input_root=root, download="never",
+        time_budget_hours=0.0, batch_mode="fixed", resume_from="", save_every=12,
         path_gopro=os.path.join(root, "missing_on_purpose"), path_hide=os.path.join(root, "HIDE"),
         run_name="smoke", total_iters=24, warmup_iters=4, progressive=((0.5, 32, 2), (0.5, 48, 2)),
         val_every=12, ckpt_every=12, log_every=4, val_images=3, val_crop=48, explain_crop=64, lam_steps=3,
@@ -3544,15 +3871,19 @@ def run_profile(cfg: Config, data: TaskData, model: nn.Module) -> Dict[str, Any]
     out: Dict[str, Any] = {"patch": patch, "batch": batch, "amp_dtype": str(dt)}
     if data.train:
         tr = Trainer(dataclasses.replace(cfg, resume=False), model, data, os.path.join(cfg.run_dir, "_profile"))
-        loader = tr._loader(patch, batch, 30, cfg.seed)
+        batch = tr.global_batch(patch, batch)
+        out["batch"] = batch
+        loader, k = tr._loader(patch, batch, 30, cfg.seed)
+        out["crops_per_frame"] = k
         it = iter(loader)
         next(it)
         t0 = time.time()
         for _ in range(20):
             next(it)
         out["data_s_per_batch"] = (time.time() - t0) / 20
-        x = torch.rand(batch, cfg.in_channels, patch, patch, device=dev)
-        y = torch.rand(batch, 3, patch, patch, device=dev)
+        per = batch // tr.n_gpu if not tr.dist else batch // tr.world
+        x = torch.rand(per * (tr.n_gpu if tr.mode.startswith("DataParallel") else 1), cfg.in_channels, patch, patch, device=dev)
+        y = torch.rand(x.shape[0], 3, patch, patch, device=dev)
         for _ in range(3):
             tr._step(x, y, cfg.lr)
         if dev.type == "cuda":
@@ -3640,8 +3971,13 @@ def run(cfg: Config) -> Dict[str, Any]:
     if cfg.mode == "benchmark":
         save_json(R, os.path.join(cfg.run_dir, "results.json"))
         return R
+    finished = True
     if need_train:
-        Trainer(cfg, model, data, cfg.run_dir).train()
+        finished = Trainer(cfg, model, data, cfg.run_dir).train()
+    if not finished:
+        teardown_distributed()
+        print("Training paused (time budget / interrupt); evaluation skipped until training completes.")
+        return R
     if world > 1:  # evaluation/explainability run on rank 0 only; the other GPUs are released
         teardown_distributed()
         if not main_rank:

@@ -4,6 +4,7 @@ import sys
 
 import numpy as np
 import pytest
+from dataclasses import replace as dc_replace
 import torch
 from PIL import Image
 
@@ -455,3 +456,92 @@ def test_bad_configured_path_never_triggers_filesystem_scan(tmp_path, monkeypatc
     S._DIR_INDEX.clear()
     S.locate(cfg, "gopro", False)
     assert os.sep not in seen and "/" not in seen
+
+
+# ---------------------------------------------------------------- batch size, time budget, checkpoints
+def test_search_max_batch():
+    assert S.search_max_batch(lambda b: b <= 23, 64) == 23
+    assert S.search_max_batch(lambda b: b <= 200, 32) == 32
+    assert S.search_max_batch(lambda b: False, 32) == 0
+
+
+def _tiny_trainer(tmp_path, **kw):
+    root = S.make_synthetic_datasets(str(tmp_path / "data"), n_seq=2, per_seq=5, n_test=2, size=64)
+    cfg = tiny_cfg(task="deblur", work_dir=str(tmp_path / "runs"), run_name="ck", kaggle_input_root=root,
+                   path_gopro=os.path.join(root, "Gopro"), path_hide=os.path.join(root, "HIDE"), download="never",
+                   progressive=((1.0, 32, 4),), val_images=2, val_crop=32, log_every=1, val_every=1000,
+                   ckpt_every=1000, save_every_minutes=0, resume_from="", **kw)
+    data = S.build_task_data(cfg, need_train=True)
+    return cfg, data
+
+
+def test_time_budget_shrinks_schedule(tmp_path):
+    cfg = tiny_cfg(total_iters=100000, warmup_iters=2000, time_budget_hours=1.0, work_dir=str(tmp_path))
+    tr = S.Trainer(cfg, S.SILVANet(cfg), S.TaskData(), cfg.run_dir)
+    assert tr._fit_budget(rate=5.0)                      # 5 it/s * ~0.95 h ~= 17k iterations
+    assert 15000 < tr.total_iters < 18000
+    assert abs(tr.lr_at(tr.total_iters - 1) - cfg.min_lr) < 1e-5 and tr.warmup() <= tr.total_iters // 10
+    assert not tr._fit_budget(rate=1e6)                  # never lengthens
+
+
+def test_checkpoint_rotation_manifest_and_corrupt_fallback(tmp_path):
+    cfg, data = _tiny_trainer(tmp_path, total_iters=9, save_every=3, keep_last=2, crops_per_image=2)
+    tr = S.Trainer(cfg, S.SILVANet(cfg), data, cfg.run_dir)
+    assert tr.train() is True
+    rd = cfg.run_dir
+    numbered = sorted(f for f in os.listdir(rd) if f.startswith("ckpt_"))
+    assert numbered == ["ckpt_0000006.pth", "ckpt_0000009.pth"]          # rotated to keep_last=2
+    man = S.load_json(os.path.join(rd, "checkpoints.json"))
+    assert [m["iter"] for m in man if m["reason"] == "step"] == [3, 6, 9]
+    assert os.path.exists(os.path.join(rd, "ck_final_ema_fp16.pth"))
+    with open(os.path.join(rd, "latest.pth"), "wb") as fh:            # corrupt the newest checkpoint
+        fh.write(b"garbage")
+    cfg2 = dc_replace(cfg, total_iters=12)
+    tr2 = S.Trainer(cfg2, S.SILVANet(cfg2), data, rd)
+    assert tr2.it == 9                                                 # fell back to ckpt_0000009.pth
+
+
+def test_pause_then_resume_from_attached_previous_session(tmp_path):
+    cfg, data = _tiny_trainer(tmp_path, total_iters=50, save_every=0)
+    tr = S.Trainer(dc_replace(cfg, time_budget_hours=1e-9, budget_mode="pause"), S.SILVANet(cfg), data, cfg.run_dir)
+    assert tr.train() is False and 1 <= tr.it < 50                     # paused at the budget, state saved
+    paused_at = tr.it
+    # next session: previous output attached read-only under the Kaggle input root
+    attached = tmp_path / "kaggle_input" / "my-output" / "runs" / cfg.run_name
+    attached.parent.mkdir(parents=True)
+    import shutil as sh
+    sh.copytree(cfg.run_dir, str(attached))
+    cfg_next = dc_replace(cfg, work_dir=str(tmp_path / "runs2"), kaggle_input_root=str(tmp_path / "kaggle_input"),
+                          resume_from="auto")
+    S._DIR_INDEX.clear()
+    tr2 = S.Trainer(cfg_next, S.SILVANet(cfg_next), data, cfg_next.run_dir)
+    assert tr2.it == paused_at and os.path.exists(os.path.join(cfg_next.run_dir, "history.json"))
+
+
+def test_notebook_source_recovered_from_linecache():
+    import linecache
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "silvanet.py")
+    src = open(path).read()
+    fake = "/tmp/ipykernel_4242/1234567.py"                            # how IPython names cell code
+    linecache.cache[fake] = (len(src), None, src.splitlines(True), fake)
+    import types
+    mod = types.ModuleType("notebook_cell")                             # a notebook's __main__ is registered too
+    sys.modules["notebook_cell"] = mod
+    try:
+        exec(compile(src, fake, "exec"), mod.__dict__)
+        rec = mod.notebook_source()
+    finally:
+        sys.modules.pop("notebook_cell", None)
+    assert rec is not None and "class SILVANet" in rec and 'if __name__ == "__main__"' in rec
+
+
+def test_torchrun_launcher_on_cpu(tmp_path):
+    root = S.make_synthetic_datasets(str(tmp_path / "data"), n_seq=2, per_seq=5, n_test=2, size=64)
+    cfg = tiny_cfg(mode="train", task="deblur", work_dir=str(tmp_path / "runs"), run_name="tr",
+                   kaggle_input_root=root, path_gopro=os.path.join(root, "Gopro"), path_hide=os.path.join(root, "HIDE"),
+                   download="never", total_iters=4, warmup_iters=1, progressive=((1.0, 32, 4),), val_every=2,
+                   ckpt_every=2, save_every=2, log_every=1, val_images=2, val_crop=32, resume_from="")
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "silvanet.py")
+    S.launch_torchrun(path, cfg, 2)
+    ck = torch.load(os.path.join(cfg.run_dir, "latest.pth"), map_location="cpu", weights_only=False)
+    assert ck["iter"] == 4 and os.path.exists(os.path.join(cfg.run_dir, "ckpt_0000004.pth"))
